@@ -102,7 +102,8 @@ impl Pasteboard {
                     let id = hash(&bytes);
 
                     ClipboardItem {
-                        entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+                        // Modified by ibis inc.: Image::bytes is shared (Arc<[u8]>, ibisOffice #323)
+                        entries: vec![ClipboardEntry::Image(Image { format, bytes: bytes.into(), id })],
                     }
                 })
             } else {
