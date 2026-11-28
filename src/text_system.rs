@@ -1320,6 +1320,8 @@ fn sfnt_of_tables(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32, ta
         }
         found.push((*tag, checksum, read(offset, length)?));
     }
+    // The directory is in the order of the tags (a reader looks a table up by binary search: skrifa, harfrust).
+    found.sort_by_key(|(tag, _, _)| *tag);
     let directory_end = 12 + 16 * found.len();
     let mut out = Vec::new();
     out.extend_from_slice(&header[..4]);
