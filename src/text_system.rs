@@ -344,15 +344,7 @@ impl PlatformTextSystem for MacTextSystem {
             file.read_exact_at(&mut bytes, at as u64).ok()?;
             Some(bytes)
         };
-        // In a collection, the font whose PostScript name is this one's (the names are read from the collection's own tables).
-        let head = read(0, 12)?;
-        let index = if head.starts_with(b"ttcf") {
-            let count = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-            let name = font.postscript_name();
-            (0..count).find(|&i| collection_postscript_name_in(&read, i) == name).unwrap_or(0)
-        } else {
-            0
-        };
+        let index = face_index_in_file(&read, font.postscript_name())?;
         let key = (path, index, tags.to_vec());
         if let Some(found) = state.font_tables.get(&key) {
             return Some((found.clone(), 0));
@@ -360,6 +352,31 @@ impl PlatformTextSystem for MacTextSystem {
         let reduced = Arc::new(sfnt_of_tables(&read, index, tags)?);
         state.font_tables.insert(key, reduced.clone());
         Some((reduced, 0))
+    }
+
+    /// The file an installed font comes from and its index in it (modified by ibis inc., K0068): for mapping the file instead of copying it (`font_data`). None for a font
+    /// that was added from memory.
+    fn font_file(&self, font_id: FontId) -> Option<(std::path::PathBuf, u32)> {
+        use std::os::unix::fs::FileExt as _;
+        let state = self.0.read();
+        let font = state.fonts.get(font_id.0)?.clone();
+        if matches!(font.handle(), Some(Handle::Memory { .. })) {
+            return None;
+        }
+        if let Some(name) = font.postscript_name()
+            && state.added_font_data.contains_key(&name)
+        {
+            return None;
+        }
+        let path = font.native_font().copy_descriptor().font_path()?;
+        let file = std::fs::File::open(&path).ok()?;
+        let read = |at: usize, len: usize| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; len];
+            file.read_exact_at(&mut bytes, at as u64).ok()?;
+            Some(bytes)
+        };
+        let index = face_index_in_file(&read, font.postscript_name())?;
+        Some((path, index))
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -1250,6 +1267,17 @@ mod tests {
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
     }
+}
+
+/// The index of the font with PostScript name `name` in the font file `read` reads from (0 for a file of one font, and for a name that is not found in a collection)
+/// (modified by ibis inc., K0068).
+fn face_index_in_file(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, name: Option<String>) -> Option<u32> {
+    let head = read(0, 12)?;
+    if !head.starts_with(b"ttcf") {
+        return Some(0);
+    }
+    let count = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+    Some((0..count).find(|&i| collection_postscript_name_in(read, i) == name).unwrap_or(0))
 }
 
 /// The PostScript name (name ID 6) of font `index` of the TrueType collection `data`, read from its `name` table
