@@ -99,6 +99,8 @@ struct MacTextSystemState {
     sized_fonts: HashMap<(usize, u32), core_text::font::CTFont>,
     /// Font files read for `font_data`, by path.
     font_files: HashMap<std::path::PathBuf, Arc<Vec<u8>>>,
+    /// The font files reduced to the tables asked for (`font_tables`), by path, the font's index in the file and the tags (modified by ibis inc., K0068).
+    font_tables: HashMap<(std::path::PathBuf, u32, Vec<[u8; 4]>), Arc<Vec<u8>>>,
     /// The data of fonts added with `add_fonts`, by PostScript name, for
     /// `font_data` (they are loaded through CoreText, which keeps no data).
     /// A font given as `Cow::Borrowed` (a mapped file: the app's downloaded
@@ -145,6 +147,7 @@ impl MacTextSystem {
             administrative_fallbacks: HashMap::default(),
             sized_fonts: HashMap::default(),
             font_files: HashMap::default(),
+            font_tables: HashMap::default(),
             added_font_data: HashMap::default(),
             synthetic: HashMap::default(),
             synthetic_ids: HashMap::default(),
@@ -314,6 +317,49 @@ impl PlatformTextSystem for MacTextSystem {
             0
         };
         Some((data, index))
+    }
+
+    /// The font file reduced to the tables asked for (modified by ibis inc., K0068): an installed font's file is read for those tables only (a Japanese typeface's
+    /// file is 25 MB, and `font_data` keeps what it reads), a font added from memory is cut from its data without a copy of the whole.
+    fn font_tables(&self, font_id: FontId, tags: &[[u8; 4]]) -> Option<(Arc<Vec<u8>>, u32)> {
+        let mut state = self.0.write();
+        let font = state.fonts.get(font_id.0)?.clone();
+        let from_slice = |data: &[u8], index: u32| sfnt_of_tables(&|at, len| data.get(at..at.checked_add(len)?).map(<[u8]>::to_vec), index, tags).map(|d| (Arc::new(d), 0));
+        if let Some(Handle::Memory { bytes, font_index }) = font.handle() {
+            return from_slice(&bytes, font_index);
+        }
+        if let Some(name) = font.postscript_name()
+            && let Some(added) = state.added_font_data.get(&name)
+        {
+            return match added {
+                AddedFontData::Shared(data) => from_slice(data, 0),
+                AddedFontData::Static(slice) => from_slice(slice, 0),
+            };
+        }
+        let path = font.native_font().copy_descriptor().font_path()?;
+        use std::os::unix::fs::FileExt as _;
+        let file = std::fs::File::open(&path).ok()?;
+        let read = |at: usize, len: usize| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; len];
+            file.read_exact_at(&mut bytes, at as u64).ok()?;
+            Some(bytes)
+        };
+        // In a collection, the font whose PostScript name is this one's (the names are read from the collection's own tables).
+        let head = read(0, 12)?;
+        let index = if head.starts_with(b"ttcf") {
+            let count = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+            let name = font.postscript_name();
+            (0..count).find(|&i| collection_postscript_name_in(&read, i) == name).unwrap_or(0)
+        } else {
+            0
+        };
+        let key = (path, index, tags.to_vec());
+        if let Some(found) = state.font_tables.get(&key) {
+            return Some((found.clone(), 0));
+        }
+        let reduced = Arc::new(sfnt_of_tables(&read, index, tags)?);
+        state.font_tables.insert(key, reduced.clone());
+        Some((reduced, 0))
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -1209,24 +1255,31 @@ mod tests {
 /// The PostScript name (name ID 6) of font `index` of the TrueType collection `data`, read from its `name` table
 /// (modified by ibis inc.: added).
 fn collection_postscript_name(data: &[u8], index: u32) -> Option<String> {
-    let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
-    let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let font = u32_at(12 + 4 * index as usize)?;
-    let tables = u16_at(font + 4)?;
-    let name_table = (0..tables).find_map(|t| {
-        let record = font + 12 + 16 * t;
-        (data.get(record..record + 4)? == b"name").then(|| u32_at(record + 8))?
+    collection_postscript_name_in(&|at, len| data.get(at..at.checked_add(len)?).map(<[u8]>::to_vec), index)
+}
+
+/// The same, for a collection that is read where it is (a file: `read(offset, length)`), the `name` table only (modified by ibis inc., K0068).
+fn collection_postscript_name_in(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32) -> Option<String> {
+    let u16_of = |b: &[u8], at: usize| b.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let u32_of = |b: &[u8], at: usize| b.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let font = u32_of(&read(12 + 4 * index as usize, 4)?, 0)?;
+    let tables = u16_of(&read(font + 4, 2)?, 0)?;
+    let records = read(font + 12, 16 * tables)?;
+    let (name_offset, name_length) = (0..tables).find_map(|t| {
+        let record = 16 * t;
+        (records.get(record..record + 4)? == b"name").then(|| Some((u32_of(&records, record + 8)?, u32_of(&records, record + 12)?)))?
     })?;
-    let count = u16_at(name_table + 2)?;
-    let strings = name_table + u16_at(name_table + 4)?;
+    let table = read(name_offset, name_length)?;
+    let count = u16_of(&table, 2)?;
+    let strings = u16_of(&table, 4)?;
     let mut found = None;
     for n in 0..count {
-        let record = name_table + 6 + 12 * n;
-        if u16_at(record + 6)? != 6 {
+        let record = 6 + 12 * n;
+        if u16_of(&table, record + 6)? != 6 {
             continue;
         }
-        let (platform, length, offset) = (u16_at(record)?, u16_at(record + 8)?, u16_at(record + 10)?);
-        let bytes = data.get(strings + offset..strings + offset + length)?;
+        let (platform, length, offset) = (u16_of(&table, record)?, u16_of(&table, record + 8)?, u16_of(&table, record + 10)?);
+        let bytes = table.get(strings + offset..strings + offset + length)?;
         let text = match platform {
             // Windows: UTF-16 big endian.
             3 => String::from_utf16(&bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok()?,
@@ -1240,4 +1293,49 @@ fn collection_postscript_name(data: &[u8], index: u32) -> Option<String> {
         found.get_or_insert(text);
     }
     found
+}
+
+/// A font file (the `index`th font when it is a collection) reduced to the tables with the tags asked for, as an sfnt of one font (modified by ibis inc., K0068): its header, a
+/// directory of the tables the font has among them, and their bytes. `read(offset, length)` reads from the file where it is. A table of 16 MB or more is left out.
+fn sfnt_of_tables(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32, tags: &[[u8; 4]]) -> Option<Vec<u8>> {
+    let u32_of = |b: &[u8], at: usize| b.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let head = read(0, 12)?;
+    let face = if head.starts_with(b"ttcf") {
+        if index >= u32_of(&head, 8)? {
+            return None;
+        }
+        u32_of(&read(12 + 4 * index as usize, 4)?, 0)? as usize
+    } else {
+        0
+    };
+    let header = read(face, 12)?;
+    let count = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let records = read(face + 12, 16 * count)?;
+    let mut found: Vec<([u8; 4], u32, Vec<u8>)> = Vec::new();
+    for tag in tags {
+        let Some(record) = (0..count).map(|i| &records[16 * i..16 * i + 16]).find(|r| &r[..4] == tag) else { continue };
+        let (checksum, offset, length) = (u32_of(record, 4)?, u32_of(record, 8)? as usize, u32_of(record, 12)? as usize);
+        if length >= 16 << 20 {
+            continue;
+        }
+        found.push((*tag, checksum, read(offset, length)?));
+    }
+    let directory_end = 12 + 16 * found.len();
+    let mut out = Vec::new();
+    out.extend_from_slice(&header[..4]);
+    out.extend_from_slice(&(found.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    let mut body_at = directory_end;
+    for (tag, checksum, bytes) in &found {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&(body_at as u32).to_be_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        body_at += bytes.len().div_ceil(4) * 4;
+    }
+    for (_, _, bytes) in &found {
+        out.extend_from_slice(bytes);
+        out.resize(out.len().div_ceil(4) * 4, 0);
+    }
+    Some(out)
 }
