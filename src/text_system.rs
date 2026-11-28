@@ -1296,7 +1296,7 @@ fn collection_postscript_name_in(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>,
 }
 
 /// A font file (the `index`th font when it is a collection) reduced to the tables with the tags asked for, as an sfnt of one font (modified by ibis inc., K0068): its header, a
-/// directory of the tables the font has among them, and their bytes. `read(offset, length)` reads from the file where it is. A table of 16 MB or more is left out.
+/// directory of the tables the font has among them, and their bytes. `read(offset, length)` reads from the file where it is. A table of 64 MB or more is left out.
 fn sfnt_of_tables(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32, tags: &[[u8; 4]]) -> Option<Vec<u8>> {
     let u32_of = |b: &[u8], at: usize| b.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let head = read(0, 12)?;
@@ -1315,7 +1315,7 @@ fn sfnt_of_tables(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32, ta
     for tag in tags {
         let Some(record) = (0..count).map(|i| &records[16 * i..16 * i + 16]).find(|r| &r[..4] == tag) else { continue };
         let (checksum, offset, length) = (u32_of(record, 4)?, u32_of(record, 8)? as usize, u32_of(record, 12)? as usize);
-        if length >= 16 << 20 {
+        if length >= 64 << 20 {
             continue;
         }
         found.push((*tag, checksum, read(offset, length)?));
