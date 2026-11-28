@@ -69,6 +69,15 @@ struct FontKey {
     font_fallbacks: Option<FontFallbacks>,
 }
 
+/// The data of a font added with `add_fonts` (modified by ibis inc., K0068).
+#[derive(Clone)]
+enum AddedFontData {
+    /// A font given as a slice that lives for the whole run (a mapped file): not copied until `font_data` asks.
+    Static(&'static [u8]),
+    /// The data in the heap.
+    Shared(Arc<Vec<u8>>),
+}
+
 struct MacTextSystemState {
     memory_source: MemSource,
     system_source: SystemSource,
@@ -92,7 +101,11 @@ struct MacTextSystemState {
     font_files: HashMap<std::path::PathBuf, Arc<Vec<u8>>>,
     /// The data of fonts added with `add_fonts`, by PostScript name, for
     /// `font_data` (they are loaded through CoreText, which keeps no data).
-    added_font_data: HashMap<String, Arc<Vec<u8>>>,
+    /// A font given as `Cow::Borrowed` (a mapped file: the app's downloaded
+    /// fonts) is held as that slice, and copied into an `Arc` only when
+    /// `font_data` asks for it (the PDF export), so it is not in the heap
+    /// otherwise (modified by ibis inc.: this was a copy of every font; K0068).
+    added_font_data: HashMap<String, AddedFontData>,
     /// Fonts drawn slanted and/or emboldened because their family has no italic or bold face (Japanese fonts such as
     /// Yu Mincho or MS Mincho): the font they copy, and whether they are emboldened and slanted (modified by ibis inc.).
     synthetic: HashMap<FontId, (FontId, bool, bool)>,
@@ -264,7 +277,18 @@ impl PlatformTextSystem for MacTextSystem {
         if let Some(Handle::Memory { bytes, font_index }) = font.handle() {
             return Some((bytes, font_index));
         }
-        if let Some(data) = font.postscript_name().and_then(|name| state.added_font_data.get(&name).cloned()) {
+        if let Some(name) = font.postscript_name()
+            && let Some(added) = state.added_font_data.get(&name).cloned()
+        {
+            let data = match added {
+                AddedFontData::Shared(data) => data,
+                // A mapped font: copied now, once, because the caller wants the whole file (the PDF export).
+                AddedFontData::Static(slice) => {
+                    let data = Arc::new(slice.to_vec());
+                    state.added_font_data.insert(name, AddedFontData::Shared(data.clone()));
+                    data
+                }
+            };
             return Some((data, 0));
         }
         // An installed font: the file CoreText has it from.
@@ -393,12 +417,8 @@ fn font_smoothing_allowed_by_user() -> bool {
 
 impl MacTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        for bytes in &fonts {
-            let data = Arc::new(bytes.to_vec());
-            if let Some(name) = FontKitFont::from_bytes(data.clone(), 0).ok().and_then(|f| f.postscript_name()) {
-                self.added_font_data.insert(name, data);
-            }
-        }
+        // (Modified by ibis inc.: no copy of the font's data is made here. A `Borrowed` font is read by CoreText from the slice
+        // itself and kept as the slice; an `Owned` one is kept once, the `Arc` the handle has. K0068.)
         let fonts = fonts
             .into_iter()
             .map(|bytes| match bytes {
@@ -409,9 +429,18 @@ impl MacTextSystemState {
                     let font = core_graphics::font::CGFont::from_data_provider(data_provider)
                         .map_err(|()| anyhow!("Could not load an embedded font."))?;
                     let font = font_kit::loaders::core_text::Font::from_core_graphics_font(font);
+                    if let Some(name) = font.postscript_name() {
+                        self.added_font_data.insert(name, AddedFontData::Static(embedded_font));
+                    }
                     Ok(Handle::from_native(&font))
                 }
-                Cow::Owned(bytes) => Ok(Handle::from_memory(Arc::new(bytes), 0)),
+                Cow::Owned(bytes) => {
+                    let data = Arc::new(bytes);
+                    if let Some(name) = FontKitFont::from_bytes(data.clone(), 0).ok().and_then(|f| f.postscript_name()) {
+                        self.added_font_data.insert(name, AddedFontData::Shared(data.clone()));
+                    }
+                    Ok(Handle::from_memory(data, 0))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         self.memory_source.add_fonts(fonts.into_iter())?;
