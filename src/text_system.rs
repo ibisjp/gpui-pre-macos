@@ -921,7 +921,7 @@ impl MacTextSystemState {
             }
         }
         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
-        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        let line = left_to_right_line(&string);
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
@@ -962,22 +962,32 @@ impl MacTextSystemState {
                     &mut runs.last_mut().unwrap().glyphs
                 }
             };
-            for ((&glyph_id, position), &glyph_utf16_ix) in run
-                .glyphs()
-                .iter()
-                .zip(run.positions().iter())
-                .zip(run.string_indices().iter())
-            {
+            // The text index each glyph shows (UTF-8). A run of right to left text has its glyphs in the order they are drawn, left to right, so the indices go down along it: they are put in the order
+            // of the text instead, as DirectWrite's cluster order does for the Windows text system (the app works out where each character is from `x_for_index`, which takes the first glyph whose
+            // index reaches the one asked for; with indices going down every character of a right to left word had the same place and no width) (modified by ibis inc.).
+            let mut utf8_indices: Vec<usize> = Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0));
+            for &glyph_utf16_ix in run.string_indices().iter() {
                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
                 if ix_converter.utf16_ix > glyph_utf16_ix {
                     // We cannot reuse current index converter, as it can only seek forward. Restart the search.
                     ix_converter = StringIndexConverter::new(text);
                 }
                 ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                utf8_indices.push(ix_converter.utf8_ix);
+            }
+            if utf8_indices.len() > 1 && utf8_indices.first() > utf8_indices.last() {
+                utf8_indices.reverse();
+            }
+            for ((&glyph_id, position), utf8_ix) in run
+                .glyphs()
+                .iter()
+                .zip(run.positions().iter())
+                .zip(utf8_indices)
+            {
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
-                    index: ix_converter.utf8_ix,
+                    index: utf8_ix,
                     is_emoji: self.is_emoji(font_id),
                 });
             }
@@ -1370,4 +1380,35 @@ fn sfnt_of_tables(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32, ta
         out.resize(out.len().div_ceil(4) * 4, 0);
     }
     Some(out)
+}
+
+/// The CTLine of `string` laid out as a line of text whose paragraph runs left to right whatever its first strong character is (modified by ibis inc.): `CTLine::new_with_attributed_string` takes
+/// the base direction from the first strong character, so a line of Hebrew and English words had its runs in the right to left order, as the text system of Windows (DirectWrite, reading direction
+/// left to right) does not. The app places the pieces of a right to left paragraph itself (`ibis-office-render` `visual_segments`) from the glyphs' places in the order of the text, so the text
+/// systems of every platform give the runs in the order of the text, each run of right to left letters reversed inside itself.
+fn left_to_right_line(string: &CFMutableAttributedString) -> CTLine {
+    use core_foundation::{base::CFRelease, dictionary::CFDictionary};
+    use core_text::line::CTLineRef;
+    #[repr(C)]
+    struct OpaqueTypesetter(std::ffi::c_void);
+    type TypesetterRef = *const OpaqueTypesetter;
+    unsafe extern "C" {
+        static kCTTypesetterOptionForcedEmbeddingLevel: core_foundation::string::CFStringRef;
+        fn CTTypesetterCreateWithAttributedStringAndOptions(string: core_foundation::attributed_string::CFAttributedStringRef, options: core_foundation::dictionary::CFDictionaryRef) -> TypesetterRef;
+        fn CTTypesetterCreateLine(typesetter: TypesetterRef, range: CFRange) -> CTLineRef;
+    }
+    unsafe {
+        let key = CFString::wrap_under_get_rule(kCTTypesetterOptionForcedEmbeddingLevel);
+        let options = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFNumber::from(0i32).as_CFType())]);
+        let typesetter = CTTypesetterCreateWithAttributedStringAndOptions(string.as_concrete_TypeRef(), options.as_concrete_TypeRef());
+        if typesetter.is_null() {
+            return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        }
+        let line = CTTypesetterCreateLine(typesetter, CFRange::init(0, string.char_len()));
+        CFRelease(typesetter as *const _);
+        if line.is_null() {
+            return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        }
+        CTLine::wrap_under_create_rule(line)
+    }
 }
