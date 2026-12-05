@@ -2895,8 +2895,10 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     if matches!(
         native_event_type,
         NSEventType::NSLeftMouseDown | NSEventType::NSLeftMouseUp | NSEventType::NSLeftMouseDragged
-    ) && is_touch_mouse_event(native_event)
-    {
+    ) && touch_mouse_event_is_a_finger(
+        mouse_event_subtype(native_event),
+        lock.touch.session_open || lock.touch.pinch.has_fingers(),
+    ) {
         // The first finger's press, release (and the session around it); dropped after a pinch took the fingers.
         if lock.touch.swallow_mouse {
             if native_event_type == NSEventType::NSLeftMouseUp && !lock.touch.pinch.has_fingers() {
@@ -3119,9 +3121,17 @@ struct MacTouch {
 
 const NS_EVENT_SUBTYPE_TOUCH: i16 = 3;
 
-fn is_touch_mouse_event(native_event: id) -> bool {
-    let subtype: i16 = unsafe { msg_send![native_event, subtype] };
-    subtype == NS_EVENT_SUBTYPE_TOUCH
+fn mouse_event_subtype(native_event: id) -> i16 {
+    unsafe { msg_send![native_event, subtype] }
+}
+
+/// Whether a mouse event is the mouse input of a finger on a touch screen (and so starts, and later ends, a touch session): its subtype is touch AND a finger (a direct `NSTouch`, not the
+/// trackpad's indirect ones) is down. A trackpad's tap-to-click comes with the touch subtype too, and no finger on the page: it is the mouse's click, not a finger's (the Mac trackpad made the
+/// menus and the cells touch-sized, GitHub issue #382). The decision is made here, in the Mac layer, and nowhere else.
+///
+/// Modified by ibis inc. for ibisOffice (2026-12-05, GitHub issue #382).
+pub fn touch_mouse_event_is_a_finger(subtype: i16, finger_down: bool) -> bool {
+    subtype == NS_EVENT_SUBTYPE_TOUCH && finger_down
 }
 
 extern "C" fn accepts_touch_events(_: &Object, _: Sel) -> BOOL {

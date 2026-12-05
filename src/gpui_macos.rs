@@ -55,6 +55,7 @@ pub(crate) use display_link::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
+pub use window::touch_mouse_event_is_a_finger;
 
 #[cfg(feature = "font-kit")]
 pub(crate) use text_system::*;
