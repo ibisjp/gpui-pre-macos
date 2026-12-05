@@ -2658,6 +2658,9 @@ extern "C" fn reset_cursor_rects(this: &Object, _: Sel) {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            // Modified by ibis inc. (ibisOffice K0142): AppKit has no public move cursor (four arrows), so the open hand, the
+            // nearest public one, stands for it; a picture of our own is not drawn.
+            CursorStyle::Move => msg_send![class!(NSCursor), openHandCursor],
         };
 
         let bounds = NSView::bounds(this as *const Object as id);
