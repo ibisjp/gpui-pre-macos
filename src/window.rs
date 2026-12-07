@@ -1488,6 +1488,28 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().content_size()
     }
 
+    // Added by ibis inc. (2026-12-07, K0191): the inverse of `bounds()` for the origin (a top-left point in the window's screen, y down).
+    fn move_to(&mut self, origin: Point<Pixels>) {
+        let this = self.0.lock();
+        let window = this.native_window;
+        let closed = this.closed.clone();
+        this.foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe {
+                    let screen = NSWindow::screen(window);
+                    if screen == nil {
+                        return;
+                    }
+                    let screen_frame = NSScreen::frame(screen);
+                    window.setFrameTopLeftPoint_(NSPoint::new(
+                        origin.x.as_f32() as f64 + screen_frame.origin.x,
+                        screen_frame.size.height - origin.y.as_f32() as f64 + screen_frame.origin.y,
+                    ));
+                })
+            })
+            .detach();
+    }
+
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.0.lock();
         let window = this.native_window;
