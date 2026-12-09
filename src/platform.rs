@@ -198,7 +198,7 @@ pub(crate) struct MacPlatformState {
     will_open_menu: Option<Box<dyn FnMut()>>,
     /// The app's hook that makes the Dock menu's items just before it is shown (modified by ibis inc., K0210).
     will_open_dock_menu: Option<Box<dyn FnMut()>>,
-    menu_actions: Vec<Box<dyn Action>>,
+    menu_actions: MenuActions,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<id>,
@@ -207,6 +207,83 @@ pub(crate) struct MacPlatformState {
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
     system_notifications: crate::system_notifications::SystemNotificationState,
+}
+
+/// The actions of the menu items; an item's tag says which (modified by ibis inc., K0210). The menu bar's items are kept; the Dock menu's are in a table of their own (tags from
+/// [`MenuActions::DOCK_TAG_BASE`]) that is emptied each time the Dock menu is made again, so that a menu made each time it is shown does not make the table grow.
+#[derive(Default)]
+pub(crate) struct MenuActions {
+    menu: Vec<Box<dyn Action>>,
+    dock: Vec<Box<dyn Action>>,
+    dock_building: bool,
+}
+
+impl MenuActions {
+    pub(crate) const DOCK_TAG_BASE: usize = 1 << 20;
+
+    /// Keep an item's action; its tag.
+    pub(crate) fn push(&mut self, action: Box<dyn Action>) -> usize {
+        if self.dock_building {
+            self.dock.push(action);
+            Self::DOCK_TAG_BASE + self.dock.len() - 1
+        } else {
+            self.menu.push(action);
+            self.menu.len() - 1
+        }
+    }
+
+    /// The Dock menu is going to be made again: its old actions go, and the actions pushed from now on are its.
+    pub(crate) fn begin_dock(&mut self) {
+        self.dock.clear();
+        self.dock_building = true;
+    }
+
+    pub(crate) fn end_dock(&mut self) {
+        self.dock_building = false;
+    }
+
+    pub(crate) fn get(&self, tag: usize) -> Option<&Box<dyn Action>> {
+        match tag.checked_sub(Self::DOCK_TAG_BASE) {
+            Some(i) => self.dock.get(i),
+            None => self.menu.get(tag),
+        }
+    }
+
+    /// How many actions are kept (the menu bar's, the Dock menu's).
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.menu.len(), self.dock.len())
+    }
+}
+
+#[cfg(test)]
+mod menu_actions_tests {
+    use super::*;
+
+    gpui::actions!(menu_actions_test, [One, Two]);
+
+    /// K0210: making the Dock menu again and again (each time it is shown) keeps the table as large as one menu's worth, and a tag finds the action it was made for.
+    #[test]
+    fn the_dock_menus_actions_do_not_pile_up() {
+        let mut actions = MenuActions::default();
+        // The menu bar has two items.
+        let bar: Vec<usize> = (0..2).map(|_| actions.push(Box::new(One))).collect();
+        assert_eq!(bar, [0, 1]);
+        // Three windows' items, made ten times.
+        for _ in 0..10 {
+            actions.begin_dock();
+            let tags: Vec<usize> = (0..3).map(|_| actions.push(Box::new(Two))).collect();
+            actions.end_dock();
+            assert_eq!(tags, [MenuActions::DOCK_TAG_BASE, MenuActions::DOCK_TAG_BASE + 1, MenuActions::DOCK_TAG_BASE + 2]);
+            assert_eq!(actions.counts(), (2, 3), "the table does not grow");
+        }
+        assert!(actions.get(0).is_some_and(|a| a.as_any().is::<One>()), "a menu bar tag finds the menu bar's action");
+        assert!(actions.get(MenuActions::DOCK_TAG_BASE + 2).is_some_and(|a| a.as_any().is::<Two>()), "a Dock tag finds the Dock's action");
+        assert!(actions.get(MenuActions::DOCK_TAG_BASE + 3).is_none());
+        // The menu bar made again later does not disturb the Dock's tags.
+        actions.push(Box::new(One));
+        assert!(actions.get(MenuActions::DOCK_TAG_BASE).is_some_and(|a| a.as_any().is::<Two>()));
+    }
 }
 
 impl MacPlatform {
@@ -265,7 +342,7 @@ impl MacPlatform {
         &self,
         menus: &Vec<Menu>,
         delegate: id,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut MenuActions,
         keymap: &Keymap,
     ) -> id {
         unsafe {
@@ -306,7 +383,7 @@ impl MacPlatform {
         &self,
         menu_items: Vec<MenuItem>,
         delegate: id,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut MenuActions,
         keymap: &Keymap,
     ) -> id {
         unsafe {
@@ -328,7 +405,7 @@ impl MacPlatform {
     unsafe fn create_menu_item(
         item: &MenuItem,
         delegate: id,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut MenuActions,
         keymap: &Keymap,
     ) -> id {
         static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
@@ -441,9 +518,8 @@ impl MacPlatform {
                     }
                     item.setEnabled_(if *disabled { NO } else { YES });
 
-                    let tag = actions.len() as NSInteger;
+                    let tag = actions.push(action.boxed_clone()) as NSInteger;
                     let _: () = msg_send![item, setTag: tag];
-                    actions.push(action.boxed_clone());
                     item
                 }
                 MenuItem::Submenu(Menu {
@@ -1235,7 +1311,10 @@ impl Platform for MacPlatform {
             let app: id = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
             let actions = &mut state.menu_actions;
+            // Modified by ibis inc. (K0210): the items of the Dock menu made before are let go (their actions), so that making the menu each time it is shown does not grow the table.
+            actions.begin_dock();
             let new = self.create_dock_menu(menu, NSWindow::delegate(app), actions, keymap);
+            actions.end_dock();
             if let Some(old) = state.dock_menu.replace(new) {
                 CFRelease(old as _)
             }
