@@ -531,7 +531,7 @@ mod tests {
         match &item.entries[0] {
             ClipboardEntry::Image(img) => {
                 assert_eq!(img.format, ImageFormat::Png);
-                assert_eq!(img.bytes, png_bytes);
+                assert_eq!(&*img.bytes, png_bytes);
             }
             other => panic!("expected Image, got {:?}", other),
         }
