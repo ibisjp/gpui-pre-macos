@@ -725,6 +725,10 @@ struct MacWindowState {
     close_callback: Option<Box<dyn FnOnce()>>,
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): captures any synchronous `insertText:`
+    // emitted during `NSTextInputContext::discardMarkedText` without re-entering GPUI's `AppCell`.
+    ime_completing: bool,
+    ime_completed_text: Option<String>,
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<Objc2Object>>,
     synthetic_drag_counter: usize,
@@ -1163,6 +1167,8 @@ impl MacWindow {
                 close_callback: None,
                 appearance_changed_callback: None,
                 input_handler: None,
+                ime_completing: false,
+                ime_completed_text: None,
                 last_key_equivalent: None,
                 last_left_mouse_down_event: None,
                 synthetic_drag_counter: 0,
@@ -2212,14 +2218,23 @@ impl PlatformWindow for MacWindow {
             .detach()
     }
 
-    // Modified by ibis inc. for ibisOffice (2026-11-14): ends the composition session of the input method (issue 202).
-    fn discard_marked_text(&self) {
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): asks macOS `NSTextInputContext` to end
+    // the active composition before focus moves, returning any text delivered synchronously via `insertText:`.
+    fn complete_ime_composition(&self) -> Option<String> {
+        {
+            let mut lock = self.0.lock();
+            lock.ime_completing = true;
+            lock.ime_completed_text = None;
+        }
         unsafe {
             let input_context: id = msg_send![class!(NSTextInputContext), currentInputContext];
             if !input_context.is_null() {
                 let _: () = msg_send![input_context, discardMarkedText];
             }
         }
+        let mut lock = self.0.lock();
+        lock.ime_completing = false;
+        lock.ime_completed_text.take().filter(|s| !s.is_empty())
     }
 
     fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
@@ -3979,11 +3994,6 @@ fn get_frame(this: &Object) -> NSRect {
 
 extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NSRange) {
     unsafe {
-        get_window_state(this)
-            .as_ref()
-            .lock()
-            .ime_key_dispatch
-            .note_ime_text_mutation();
         let is_attributed_string: BOOL =
             msg_send![text, isKindOfClass: [class!(NSAttributedString)]];
         let text: id = if is_attributed_string == YES {
@@ -3993,6 +4003,21 @@ extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NS
         };
 
         let text = text.to_str();
+        // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): capture synchronous `insertText:` during `complete_ime_composition`.
+        {
+            let window_state = get_window_state(this);
+            let mut lock = window_state.as_ref().lock();
+            if lock.ime_completing {
+                if !text.is_empty() {
+                    match lock.ime_completed_text.as_mut() {
+                        Some(existing) => existing.push_str(text),
+                        None => lock.ime_completed_text = Some(text.to_string()),
+                    }
+                }
+                return;
+            }
+            lock.ime_key_dispatch.note_ime_text_mutation();
+        }
         let replacement_range = replacement_range.to_range();
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, text)
@@ -4008,11 +4033,14 @@ extern "C" fn set_marked_text(
     replacement_range: NSRange,
 ) {
     unsafe {
-        get_window_state(this)
-            .as_ref()
-            .lock()
-            .ime_key_dispatch
-            .note_ime_text_mutation();
+        {
+            let window_state = get_window_state(this);
+            let mut lock = window_state.as_ref().lock();
+            if lock.ime_completing {
+                return;
+            }
+            lock.ime_key_dispatch.note_ime_text_mutation();
+        }
         let is_attributed_string: BOOL =
             msg_send![text, isKindOfClass: [class!(NSAttributedString)]];
         // Modified by ibis inc.: the clauses of the marked text with the line the input method gives each: the `NSUnderline`
@@ -4070,11 +4098,12 @@ extern "C" fn set_marked_text(
 }
 extern "C" fn unmark_text(this: &Object, _: Sel) {
     unsafe {
-        get_window_state(this)
-            .as_ref()
-            .lock()
-            .ime_key_dispatch
-            .note_ime_text_mutation();
+        let window_state = get_window_state(this);
+        let mut lock = window_state.as_ref().lock();
+        if lock.ime_completing {
+            return;
+        }
+        lock.ime_key_dispatch.note_ime_text_mutation();
     }
     with_input_handler(this, |input_handler| input_handler.unmark_text());
 }
