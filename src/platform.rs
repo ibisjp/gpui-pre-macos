@@ -919,12 +919,47 @@ impl Platform for MacPlatform {
                 panel.setCanCreateDirectories(true);
                 panel.setResolvesAliases(false);
 
-                // Files of other extensions are greyed out (modified by ibis inc.).
-                if !options.extensions.is_empty() && !options.directories {
-                    let types: Vec<_> = options.extensions.iter().map(|e| NSString::from_str(e)).collect();
-                    #[allow(deprecated)]
-                    panel.setAllowedFileTypes(Some(&objc2_foundation::NSArray::from_retained_slice(&types)));
-                }
+                // Filter drop-down accessory view for open dialog (modified by ibis inc.: K0189 D2-A).
+                let filters: Vec<(String, Vec<String>)> = if !options.directories {
+                    options
+                        .filters
+                        .iter()
+                        .map(|f| (f.label.to_string(), f.extensions.clone()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let (picker_ptr, filters_addr): (usize, usize) = if !filters.is_empty() {
+                    let filters_ptr = Box::into_raw(Box::new(filters));
+                    let picker = unsafe {
+                        let filters_ref = &*filters_ptr;
+                        let popup: id = msg_send![class!(NSPopUpButton), alloc];
+                        let popup: id = msg_send![popup, initWithFrame: NSRect::new(NSPoint::new(0., 0.), NSSize::new(300., 26.)) pullsDown: NO];
+                        for (label, _) in filters_ref {
+                            let _: () = msg_send![popup, addItemWithTitle: ns_string(label)];
+                        }
+                        let _: () = msg_send![popup, selectItemAtIndex: 0 as NSInteger];
+                        let picker: id = msg_send![open_filter_picker_class(), new];
+                        (*(picker as *mut Object)).set_ivar::<*mut c_void>(
+                            "panel",
+                            objc2::rc::Retained::as_ptr(&panel) as *mut c_void,
+                        );
+                        (*(picker as *mut Object)).set_ivar::<*mut c_void>("filters", filters_ptr as *mut c_void);
+                        let _: () = msg_send![popup, setTarget: picker];
+                        let _: () = msg_send![popup, setAction: sel!(filterChanged:)];
+                        let panel_id = objc2::rc::Retained::as_ptr(&panel) as id;
+                        let _: () = msg_send![panel_id, setAccessoryView: popup];
+                        let _: () = msg_send![panel_id, setAccessoryViewDisclosed: YES];
+                        // Apply initial filter (index 0).
+                        let _: () = msg_send![picker, filterChanged: popup];
+                        // The panel holds the pop-up now.
+                        let _: () = msg_send![popup, release];
+                        picker
+                    };
+                    (picker as usize, filters_ptr as usize)
+                } else {
+                    (0, 0)
+                };
 
                 let done_tx = Cell::new(Some(done_tx));
                 let handler = RcBlock::new({
@@ -942,6 +977,15 @@ impl Platform for MacPlatform {
                                 .filter_map(|url| url.to_file_path())
                                 .collect::<Vec<_>>()
                         });
+                        if picker_ptr != 0 {
+                            unsafe {
+                                let panel_id = objc2::rc::Retained::as_ptr(&panel) as id;
+                                let _: () = msg_send![panel_id, setAccessoryView: std::ptr::null_mut::<Object>()];
+                                let picker = picker_ptr as id;
+                                let _: () = msg_send![picker, release];
+                                drop(Box::from_raw(filters_addr as *mut Vec<(String, Vec<String>)>));
+                            }
+                        }
                         _ = done_tx.send(Ok(result));
                     }
                 });
@@ -1801,6 +1845,49 @@ extern "C" fn handle_dock_menu(this: &mut Object, _: Sel, _: id) -> id {
             id
         } else {
             nil
+        }
+    }
+}
+
+/// The target of the open dialog's filter pop-up (modified by ibis inc.: added, K0189 D2-A):
+/// `filterChanged:` updates the panel's `allowedFileTypes` (or clears it to `nil` for "All files").
+fn open_filter_picker_class() -> *const Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        let mut decl = ClassDecl::new("GPUIOpenFilterPicker", class!(NSObject)).unwrap();
+        decl.add_ivar::<*mut c_void>("panel");
+        decl.add_ivar::<*mut c_void>("filters");
+        unsafe {
+            decl.add_method(
+                sel!(filterChanged:),
+                open_filter_changed as extern "C" fn(&mut Object, Sel, id),
+            );
+        }
+        decl.register() as *const Class as usize
+    }) as *const Class
+}
+
+extern "C" fn open_filter_changed(this: &mut Object, _: Sel, sender: id) {
+    unsafe {
+        let panel = *this.get_ivar::<*mut c_void>("panel") as id;
+        let filters = &*(*this.get_ivar::<*mut c_void>("filters") as *const Vec<(String, Vec<String>)>);
+        if panel.is_null() || sender.is_null() {
+            return;
+        }
+        let index: NSInteger = msg_send![sender, indexOfSelectedItem];
+        let Some((_, extensions)) = usize::try_from(index).ok().and_then(|i| filters.get(i)) else {
+            return;
+        };
+        if extensions.is_empty() {
+            let _: () = msg_send![panel, setAllowedFileTypes: std::ptr::null_mut::<Object>()];
+        } else {
+            let types: id = msg_send![class!(NSMutableArray), array];
+            for extension in extensions {
+                if !extension.is_empty() {
+                    let _: () = msg_send![types, addObject: ns_string(extension)];
+                }
+            }
+            let _: () = msg_send![panel, setAllowedFileTypes: types];
         }
     }
 }
