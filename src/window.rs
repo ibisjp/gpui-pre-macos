@@ -1,5 +1,6 @@
 // Modified by ibis inc. for ibisOffice (2026-10-21): use a fixed `GPUIContentView` subclass with `accesskit_macos::Adapter` instead of `SubclassingAdapter::for_window` so AppKit's KVO subclass on `nextResponder` (used by Touch Bar) is not clobbered on teardown (GitHub issue #17, contributed by uchidama under CLA: https://github.com/ibisjp/ibis-office/issues/17#issuecomment-6301723328).
 // Modified by ibis inc. for ibisOffice (2026-12-12, GitHub issue #408): extract `MacTouch` state transitions and `MacMouseEventKind` classifier into testable functions, prevent stale touch session / swallow state from affecting subsequent trackpad clicks, add opt-in `IBIS_TOUCH_LOG=1` diagnostic logging, and expose synthetic `CGEvent`->`NSEvent` classification helper for tests.
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0169): prevent macOS IME composition commits (`insertText:` / `setMarkedText:` / `unmarkText`) followed by `doCommandBySelector:` (such as `insertTab:`) within the same `handleEvent:` call from forwarding the original keystroke as a GPUI `KeyDown` after `marked_text_range` was cleared.
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -732,8 +733,7 @@ struct MacWindowState {
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
-    keystroke_for_do_command: Option<Keystroke>,
-    do_command_handled: Option<bool>,
+    ime_key_dispatch: ImeKeyDispatch,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -1175,8 +1175,7 @@ impl MacWindow {
                     .as_ref()
                     .is_none_or(|titlebar| titlebar.appears_transparent),
                 previous_modifiers_changed_event: None,
-                keystroke_for_do_command: None,
-                do_command_handled: None,
+                ime_key_dispatch: ImeKeyDispatch::default(),
                 external_files_dragged: false,
                 first_mouse: false,
                 touch: MacTouch::default(),
@@ -2847,8 +2846,8 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
             {
                 {
                     let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
-                    lock.do_command_handled.take();
+                    lock.ime_key_dispatch
+                        .begin(key_down_event.keystroke.clone(), is_composing);
                     drop(lock);
                 }
 
@@ -2856,11 +2855,13 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                     let input_context: id = msg_send![this, inputContext];
                     msg_send![input_context, handleEvent: native_event]
                 };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
-                if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
+                if let Some(handled) = window_state
+                    .as_ref()
+                    .lock()
+                    .ime_key_dispatch
+                    .finish(handled == YES)
+                {
                     return handled as BOOL;
-                } else if handled == YES {
-                    return YES;
                 }
 
                 let handled = run_callback(PlatformInput::KeyDown(key_down_event));
@@ -3978,6 +3979,11 @@ fn get_frame(this: &Object) -> NSRect {
 
 extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NSRange) {
     unsafe {
+        get_window_state(this)
+            .as_ref()
+            .lock()
+            .ime_key_dispatch
+            .note_ime_text_mutation();
         let is_attributed_string: BOOL =
             msg_send![text, isKindOfClass: [class!(NSAttributedString)]];
         let text: id = if is_attributed_string == YES {
@@ -4002,6 +4008,11 @@ extern "C" fn set_marked_text(
     replacement_range: NSRange,
 ) {
     unsafe {
+        get_window_state(this)
+            .as_ref()
+            .lock()
+            .ime_key_dispatch
+            .note_ime_text_mutation();
         let is_attributed_string: BOOL =
             msg_send![text, isKindOfClass: [class!(NSAttributedString)]];
         // Modified by ibis inc.: the clauses of the marked text with the line the input method gives each: the `NSUnderline`
@@ -4058,6 +4069,13 @@ extern "C" fn set_marked_text(
     }
 }
 extern "C" fn unmark_text(this: &Object, _: Sel) {
+    unsafe {
+        get_window_state(this)
+            .as_ref()
+            .lock()
+            .ime_key_dispatch
+            .note_ime_text_mutation();
+    }
     with_input_handler(this, |input_handler| input_handler.unmark_text());
 }
 
@@ -4092,20 +4110,33 @@ extern "C" fn attributed_substring_for_proposed_range(
 
 // We ignore which selector it asks us to do because the user may have
 // bound the shortcut to something else.
+// Modified by ibis inc. (ibisOffice K0169): if the key event started while composing and the IME
+// already modified/committed text via `insertText:` / `setMarkedText:` / `unmarkText` in the same
+// `handleEvent:` call, suppress forwarding the trailing selector as a GPUI `KeyDown` so Tab/Enter
+// does not both commit IME text and trigger focus movement or submission.
 extern "C" fn do_command_by_selector(this: &Object, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
-    let keystroke = lock.keystroke_for_do_command.take();
+    let keystroke = match lock.ime_key_dispatch.take_keystroke_for_do_command() {
+        DoCommandAction::Forward(keystroke) => keystroke,
+        DoCommandAction::Suppress => {
+            if std::env::var_os("IBIS_IME_LOG").is_some() {
+                eprintln!("ime doCommandBySelector suppressed after composition text mutation");
+            }
+            return;
+        }
+        DoCommandAction::Ignore => return,
+    };
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
+    if let Some(callback) = event_callback.as_mut() {
         let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
             keystroke,
             is_held: false,
             prefer_character_input: false,
         }));
-        state.as_ref().lock().do_command_handled = Some(!handled.propagate);
+        state.as_ref().lock().ime_key_dispatch.record_do_command_handled(!handled.propagate);
     }
 
     state.as_ref().lock().event_callback = event_callback;
@@ -4515,12 +4546,177 @@ extern "C" fn toggle_tab_bar(this: &Object, _sel: Sel, _id: id) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DoCommandAction {
+    Forward(Keystroke),
+    Suppress,
+    Ignore,
+}
+
+/// Tracks the active `NSTextInputContext handleEvent:` key dispatch (modified by ibis inc., K0169).
+///
+/// On macOS, Japanese IMEs can commit marked text via `insertText:` (clearing `marked_text_range`)
+/// and immediately invoke `doCommandBySelector:` (such as `insertTab:`) within the same
+/// `handleEvent:` call. Forwarding that trailing command as a GPUI `KeyDown` after composition was
+/// cleared causes a single Tab press to both commit IME text and advance focus to the next field.
+#[derive(Default)]
+struct ImeKeyDispatch {
+    keystroke_for_do_command: Option<Keystroke>,
+    do_command_handled: Option<bool>,
+    started_composing: bool,
+    ime_mutated_text: bool,
+}
+
+impl ImeKeyDispatch {
+    fn begin(&mut self, keystroke: Keystroke, is_composing: bool) {
+        self.keystroke_for_do_command = Some(keystroke);
+        self.do_command_handled = None;
+        self.started_composing = is_composing;
+        self.ime_mutated_text = false;
+    }
+
+    fn note_ime_text_mutation(&mut self) {
+        if self.keystroke_for_do_command.is_some() {
+            self.ime_mutated_text = true;
+        }
+    }
+
+    fn take_keystroke_for_do_command(&mut self) -> DoCommandAction {
+        let Some(keystroke) = self.keystroke_for_do_command.take() else {
+            return DoCommandAction::Ignore;
+        };
+        if self.started_composing && self.ime_mutated_text {
+            self.do_command_handled = Some(true);
+            return DoCommandAction::Suppress;
+        }
+        DoCommandAction::Forward(keystroke)
+    }
+
+    fn record_do_command_handled(&mut self, handled: bool) {
+        self.do_command_handled = Some(handled);
+    }
+
+    fn finish(&mut self, input_context_handled: bool) -> Option<bool> {
+        self.keystroke_for_do_command = None;
+        let consumed_by_composition = self.started_composing && self.ime_mutated_text;
+        self.started_composing = false;
+        self.ime_mutated_text = false;
+        if let Some(handled) = self.do_command_handled.take() {
+            Some(handled)
+        } else if input_context_handled || consumed_by_composition {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn key(name: &str, shift: bool) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            key: name.to_string(),
+            key_char: None,
+        }
+    }
+
     #[test]
     fn display_id_for_screen_returns_none_for_null_screen() {
         assert_eq!(display_id_for_screen(nil), None);
+    }
+
+    #[test]
+    fn k0169_ime_commit_then_do_command_tab_is_suppressed() {
+        let mut d = ImeKeyDispatch::default();
+        d.begin(key("tab", false), true);
+        // Japanese IME commits marked text via insertText:, then invokes doCommandBySelector:(insertTab:).
+        d.note_ime_text_mutation();
+        assert_eq!(d.take_keystroke_for_do_command(), DoCommandAction::Suppress);
+        // A second spurious doCommandBySelector: in the same event is ignored rather than suppressed.
+        assert_eq!(d.take_keystroke_for_do_command(), DoCommandAction::Ignore);
+        assert_eq!(d.finish(true), Some(true));
+    }
+
+    #[test]
+    fn k0169_ime_commit_then_do_command_shift_tab_and_enter_and_escape_are_suppressed() {
+        let mut d = ImeKeyDispatch::default();
+        for (name, shift) in [("tab", true), ("enter", false), ("escape", false)] {
+            d.begin(key(name, shift), true);
+            d.note_ime_text_mutation();
+            assert_eq!(
+                d.take_keystroke_for_do_command(),
+                DoCommandAction::Suppress,
+                "key={name} shift={shift}"
+            );
+            assert_eq!(d.finish(false), Some(true), "key={name} shift={shift}");
+        }
+    }
+
+    #[test]
+    fn k0169_ime_mutation_without_do_command_still_consumes_event_when_handle_event_returns_no() {
+        let mut d = ImeKeyDispatch::default();
+        d.begin(key("tab", false), true);
+        d.note_ime_text_mutation();
+        // Neither doCommandBySelector nor YES from handleEvent: fallback KeyDown must still be skipped.
+        assert_eq!(d.finish(false), Some(true));
+    }
+
+    #[test]
+    fn k0169_non_composing_do_command_tab_and_shift_tab_still_forward() {
+        let mut d = ImeKeyDispatch::default();
+        for (name, shift) in [("tab", false), ("tab", true), ("enter", false), ("escape", false)] {
+            let expected = key(name, shift);
+            d.begin(expected.clone(), false);
+            assert_eq!(
+                d.take_keystroke_for_do_command(),
+                DoCommandAction::Forward(expected)
+            );
+            d.record_do_command_handled(true);
+            assert_eq!(d.finish(true), Some(true));
+        }
+    }
+
+    #[test]
+    fn k0169_composing_key_without_ime_text_mutation_still_forwards_do_command() {
+        let mut d = ImeKeyDispatch::default();
+        let expected = key("left", false);
+        d.begin(expected.clone(), true);
+        // IME did not call insertText:/setMarkedText:/unmarkText, only doCommandBySelector:.
+        assert_eq!(
+            d.take_keystroke_for_do_command(),
+            DoCommandAction::Forward(expected)
+        );
+        d.record_do_command_handled(false);
+        assert_eq!(d.finish(false), Some(false));
+    }
+
+    #[test]
+    fn k0169_second_tab_after_composition_commit_is_not_affected_by_stale_state() {
+        let mut d = ImeKeyDispatch::default();
+        // 1st Tab: commits IME composition and suppresses focus move.
+        d.begin(key("tab", false), true);
+        d.note_ime_text_mutation();
+        assert_eq!(d.take_keystroke_for_do_command(), DoCommandAction::Suppress);
+        assert_eq!(d.finish(true), Some(true));
+
+        // Stray mutation and doCommandBySelector outside handleEvent: must not leak into next key event.
+        d.note_ime_text_mutation();
+        assert_eq!(d.take_keystroke_for_do_command(), DoCommandAction::Ignore);
+
+        // 2nd Tab: now non-composing, must forward normally to advance focus.
+        let tab = key("tab", false);
+        d.begin(tab.clone(), false);
+        assert_eq!(
+            d.take_keystroke_for_do_command(),
+            DoCommandAction::Forward(tab)
+        );
+        d.record_do_command_handled(true);
+        assert_eq!(d.finish(true), Some(true));
     }
 }
