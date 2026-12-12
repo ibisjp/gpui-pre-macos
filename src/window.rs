@@ -1,4 +1,5 @@
 // Modified by ibis inc. for ibisOffice (2026-10-21): use a fixed `GPUIContentView` subclass with `accesskit_macos::Adapter` instead of `SubclassingAdapter::for_window` so AppKit's KVO subclass on `nextResponder` (used by Touch Bar) is not clobbered on teardown (GitHub issue #17, contributed by uchidama under CLA: https://github.com/ibisjp/ibis-office/issues/17#issuecomment-6301723328).
+// Modified by ibis inc. for ibisOffice (2026-12-12, GitHub issue #408): extract `MacTouch` state transitions and `MacMouseEventKind` classifier into testable functions, prevent stale touch session / swallow state from affecting subsequent trackpad clicks, add opt-in `IBIS_TOUCH_LOG=1` diagnostic logging, and expose synthetic `CGEvent`->`NSEvent` classification helper for tests.
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -2913,45 +2914,30 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let mut lock = window_state.as_ref().lock();
     let window_height = lock.content_size().height;
     let native_event_type = unsafe { native_event.eventType() };
-    // ibis inc. (#209): the mouse input AppKit makes of a touch (event subtype touch).
-    if matches!(
-        native_event_type,
-        NSEventType::NSLeftMouseDown | NSEventType::NSLeftMouseUp | NSEventType::NSLeftMouseDragged
-    ) && touch_mouse_event_is_a_finger(
+    // ibis inc. (#209, #382, #408): the mouse input AppKit makes of a touch (event subtype touch).
+    let mouse_kind = mac_mouse_event_kind(native_event_type);
+    if let Some(kind) = mouse_kind {
+        let is_finger = kind.is_left_touch_candidate() && touch_mouse_event_is_a_finger(
         mouse_event_subtype(native_event),
-        lock.touch.session_open || lock.touch.pinch.has_fingers(),
-    ) {
-        // The first finger's press, release (and the session around it); dropped after a pinch took the fingers.
-        if lock.touch.swallow_mouse {
-            if native_event_type == NSEventType::NSLeftMouseUp && !lock.touch.pinch.has_fingers() {
-                lock.touch.swallow_mouse = false;
-            }
+        lock.touch.finger_down_for(kind),
+    );
+        let decision = lock.touch.apply_mouse_event(kind, is_finger);
+        if touch_log_enabled() {
+            let subtype = if kind == MacMouseEventKind::Pressure { None } else { Some(mouse_event_subtype(native_event)) };
+            let stage = if kind == MacMouseEventKind::Pressure { Some(unsafe { native_event.stage() }) } else { None };
+            eprintln!(
+                "[ibis-touch macos] mouse kind={kind:?} subtype={subtype:?} stage={stage:?} is_finger={is_finger} swallow={} touch_session={:?}",
+                decision.swallow,
+                decision.touch_session.as_ref().map(|_| "Started"),
+            );
+        }
+        if decision.swallow {
             return;
         }
-        let position = lock.touch.last_position;
-        match native_event_type {
-            NSEventType::NSLeftMouseDown => {
-                lock.touch.mouse_seen = true;
-                // The session starts before the press it contains (the touch may not have been reported yet).
-                let start = !lock.touch.session_open;
-                lock.touch.session_open = true;
-                if start {
-                    drop(lock);
-                    dispatch_touch_input(
-                        &window_state,
-                        PlatformInput::TouchSession(TouchSessionEvent {
-                            phase: TouchPhase::Started,
-                            position,
-                        }),
-                    );
-                    lock = window_state.as_ref().lock();
-                }
-            }
-            NSEventType::NSLeftMouseUp => {
-                // The session ends after the release (below, once it was dispatched).
-                lock.touch.end_after_mouse_up = true;
-            }
-            _ => {}
+        if let Some(input) = decision.touch_session {
+            drop(lock);
+            dispatch_touch_input(&window_state, input);
+            lock = window_state.as_ref().lock();
         }
     }
     match native_event_type {
@@ -3103,42 +3089,259 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
             callback(event);
             window_state.lock().event_callback = Some(callback);
         }
-        // ibis inc. (#209): the touch's session ends after the release it contained.
-        let end = {
-            let mut lock = window_state.as_ref().lock();
-            let end = lock.touch.end_after_mouse_up && lock.touch.session_open;
-            lock.touch.end_after_mouse_up = false;
-            if end {
-                lock.touch.session_open = false;
+        // ibis inc. (#209, #408): the touch's session ends after the release it contained.
+        let end = window_state.as_ref().lock().touch.after_mouse_event();
+        if let Some(input) = end {
+            if touch_log_enabled() {
+                eprintln!("[ibis-touch macos] mouse_up -> TouchSession(Ended)");
             }
-            end.then_some(lock.touch.last_position)
-        };
-        if let Some(position) = end {
-            dispatch_touch_input(
-                &window_state,
-                PlatformInput::TouchSession(TouchSessionEvent { phase: TouchPhase::Ended, position }),
-            );
+            dispatch_touch_input(&window_state, input);
         }
     }
 }
 
-// ----- touch screen fingers (ibis inc., #209) -----
+// ----- touch screen fingers (ibis inc., #209, #382, #408) -----
 //
 // The first finger of a touch screen works like the mouse (AppKit turns it into mouse events of the touch subtype).
 // This follows the fingers (NSTouch, the direct type: not the trackpad's) through gpui's shared `PinchTracker`:
 // a second finger takes the first finger's press back (`TouchSessionEvent` `Cancelled`, no release) and starts a
 // pinch, and the mouse events of the touch are dropped until every finger is up.
 
+fn touch_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("IBIS_TOUCH_LOG").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Mouse/pressure event categories handled by macOS touch classification (GitHub issue #408).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacMouseEventKind {
+    LeftDown,
+    LeftUp,
+    LeftDragged,
+    RightDown,
+    RightUp,
+    OtherDown,
+    Pressure,
+}
+
+impl MacMouseEventKind {
+    /// Only left-button press/drag/release events can belong to a single-finger touch session.
+    pub fn is_left_touch_candidate(self) -> bool {
+        matches!(self, Self::LeftDown | Self::LeftUp | Self::LeftDragged)
+    }
+}
+
+fn mac_mouse_event_kind(event_type: NSEventType) -> Option<MacMouseEventKind> {
+    match event_type {
+        NSEventType::NSLeftMouseDown => Some(MacMouseEventKind::LeftDown),
+        NSEventType::NSLeftMouseUp => Some(MacMouseEventKind::LeftUp),
+        NSEventType::NSLeftMouseDragged => Some(MacMouseEventKind::LeftDragged),
+        NSEventType::NSRightMouseDown => Some(MacMouseEventKind::RightDown),
+        NSEventType::NSRightMouseUp => Some(MacMouseEventKind::RightUp),
+        NSEventType::NSOtherMouseDown => Some(MacMouseEventKind::OtherDown),
+        NSEventType::NSEventTypePressure => Some(MacMouseEventKind::Pressure),
+        _ => None,
+    }
+}
+
+/// Result of classifying a mouse event against the active direct-touch session.
+#[derive(Debug)]
+pub struct MacMouseDecision {
+    pub swallow: bool,
+    pub touch_session: Option<PlatformInput>,
+}
+
+/// Direct touch-screen session state for a macOS window (ibis inc., #209, #382, #408).
 #[derive(Default)]
-struct MacTouch {
+pub struct MacTouch {
     pinch: gpui::PinchTracker,
-    /// Mouse events of the touch are dropped (a pinch took the fingers over).
+    /// Mouse events of the touch are dropped (a pinch or cancellation took the fingers over).
     swallow_mouse: bool,
     session_open: bool,
     /// A mouse event of the touch came in this session (the session then ends after its release).
     mouse_seen: bool,
     end_after_mouse_up: bool,
     last_position: Point<Pixels>,
+}
+
+impl MacTouch {
+    /// Whether a direct touch-screen finger or open touch session is active for `kind`.
+    /// A new left-button press with zero direct fingers on screen clears any stale session or
+    /// swallow flag left by a previous touch whose release was lost (GitHub issue #408).
+    pub fn finger_down_for(&mut self, kind: MacMouseEventKind) -> bool {
+        if kind == MacMouseEventKind::LeftDown && !self.pinch.has_fingers() {
+            self.session_open = false;
+            self.mouse_seen = false;
+            self.end_after_mouse_up = false;
+            self.swallow_mouse = false;
+        }
+        self.session_open || self.pinch.has_fingers()
+    }
+
+    /// Apply a pre-classified mouse event (`is_finger` from `touch_mouse_event_is_a_finger`).
+    pub fn apply_mouse_event(&mut self, kind: MacMouseEventKind, is_finger: bool) -> MacMouseDecision {
+        if is_finger {
+            if self.swallow_mouse {
+                if kind == MacMouseEventKind::LeftUp && !self.pinch.has_fingers() {
+                    self.swallow_mouse = false;
+                }
+                return MacMouseDecision { swallow: true, touch_session: None };
+            }
+            let position = self.last_position;
+            match kind {
+                MacMouseEventKind::LeftDown => {
+                    self.mouse_seen = true;
+                    let start = !self.session_open;
+                    self.session_open = true;
+                    let touch_session = start.then(|| {
+                        PlatformInput::TouchSession(TouchSessionEvent {
+                            phase: TouchPhase::Started,
+                            position,
+                        })
+                    });
+                    return MacMouseDecision { swallow: false, touch_session };
+                }
+                MacMouseEventKind::LeftUp => {
+                    self.end_after_mouse_up = true;
+                }
+                _ => {}
+            }
+        } else if kind == MacMouseEventKind::LeftUp {
+            if self.swallow_mouse && !self.pinch.has_fingers() {
+                self.swallow_mouse = false;
+            }
+            if self.session_open && self.mouse_seen && !self.pinch.has_fingers() {
+                self.end_after_mouse_up = true;
+            }
+        }
+        MacMouseDecision { swallow: false, touch_session: None }
+    }
+
+    /// Classify and apply a mouse/pressure event by kind and AppKit subtype (uses the same
+    /// single decision function as `handle_view_event`).
+    pub fn before_mouse_event(&mut self, kind: MacMouseEventKind, subtype: i16) -> MacMouseDecision {
+        let finger_down = self.finger_down_for(kind);
+        let is_finger = mac_mouse_event_is_a_finger(kind, subtype, finger_down);
+        self.apply_mouse_event(kind, is_finger)
+    }
+
+    /// Emit `TouchSession(Ended)` after the promoted `NSLeftMouseUp` has been dispatched.
+    pub fn after_mouse_event(&mut self) -> Option<PlatformInput> {
+        let end = self.end_after_mouse_up && self.session_open;
+        self.end_after_mouse_up = false;
+        if end {
+            self.session_open = false;
+            self.mouse_seen = false;
+        }
+        end.then(|| {
+            PlatformInput::TouchSession(TouchSessionEvent {
+                phase: TouchPhase::Ended,
+                position: self.last_position,
+            })
+        })
+    }
+
+    /// Process a single `NSTouch` sample (`touch_type == 0` is direct touch screen; indirect
+    /// trackpad touches have `touch_type == 1` and are ignored).
+    /// `phase`: 1 = began, 2 = moved, 8 = ended, 16 = cancelled.
+    pub fn on_touch(
+        &mut self,
+        touch_type: i64,
+        phase: u64,
+        id: i64,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+    ) -> Vec<PlatformInput> {
+        use gpui::{PinchDown, PinchEvent, PinchMove, PinchUp};
+        let mut inputs = Vec::new();
+        // The trackpad's touches (indirect, touch_type != 0) are not fingers on the page.
+        if touch_type != 0 {
+            return inputs;
+        }
+        match phase {
+            1 => match self.pinch.down(id, position) {
+                PinchDown::Single => {
+                    self.last_position = position;
+                    self.swallow_mouse = false;
+                    self.mouse_seen = false;
+                    self.end_after_mouse_up = false;
+                    if !self.session_open {
+                        self.session_open = true;
+                        inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
+                            phase: TouchPhase::Started,
+                            position,
+                        }));
+                    }
+                }
+                PinchDown::Begin { cancelled, center } => {
+                    self.swallow_mouse = true;
+                    if self.session_open {
+                        self.session_open = false;
+                        self.mouse_seen = false;
+                        self.end_after_mouse_up = false;
+                        inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
+                            phase: TouchPhase::Cancelled,
+                            position: cancelled.1,
+                        }));
+                    }
+                    inputs.push(PlatformInput::Pinch(PinchEvent {
+                        position: center,
+                        delta: 0.0,
+                        modifiers,
+                        phase: TouchPhase::Started,
+                    }));
+                }
+                PinchDown::Ignored => {}
+            },
+            2 => match self.pinch.moved(id, position) {
+                PinchMove::Single => self.last_position = position,
+                PinchMove::Update { center, delta } => inputs.push(PlatformInput::Pinch(PinchEvent {
+                    position: center,
+                    delta,
+                    modifiers,
+                    phase: TouchPhase::Moved,
+                })),
+                PinchMove::Ignored => {}
+            },
+            8 | 16 => match self.pinch.up(id, position) {
+                PinchUp::Single => {
+                    self.last_position = position;
+                    if phase == 16 && self.session_open {
+                        self.session_open = false;
+                        self.end_after_mouse_up = false;
+                        if self.mouse_seen {
+                            self.swallow_mouse = true;
+                        }
+                        self.mouse_seen = false;
+                        inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
+                            phase: TouchPhase::Cancelled,
+                            position,
+                        }));
+                    } else if self.session_open && !self.mouse_seen {
+                        // No mouse input was made of this touch: the session ends with the finger. (With mouse
+                        // input it ends after the release.)
+                        self.session_open = false;
+                        self.end_after_mouse_up = false;
+                        inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
+                            phase: TouchPhase::Ended,
+                            position,
+                        }));
+                    }
+                }
+                PinchUp::End { center } => inputs.push(PlatformInput::Pinch(PinchEvent {
+                    position: center,
+                    delta: 0.0,
+                    modifiers,
+                    phase: TouchPhase::Ended,
+                })),
+                PinchUp::Ignored => {}
+            },
+            _ => {}
+        }
+        inputs
+    }
 }
 
 const NS_EVENT_SUBTYPE_TOUCH: i16 = 3;
@@ -3156,6 +3359,115 @@ pub fn touch_mouse_event_is_a_finger(subtype: i16, finger_down: bool) -> bool {
     subtype == NS_EVENT_SUBTYPE_TOUCH && finger_down
 }
 
+/// Full macOS mouse/pressure event finger classification (GitHub issue #408):
+/// only left-button events with touch subtype while a direct finger is down count as a finger.
+pub fn mac_mouse_event_is_a_finger(kind: MacMouseEventKind, subtype: i16, finger_down: bool) -> bool {
+    kind.is_left_touch_candidate() && touch_mouse_event_is_a_finger(subtype, finger_down)
+}
+
+/// Synthesize a real macOS `CGEvent` -> `NSEvent` (`eventWithCGEvent:`) with `kCGMouseEventSubtype`
+/// set to `subtype`, run it through the exact macOS touch classification + `platform_input_from_native`
+/// pipeline, and return `(observed_ns_event_subtype, emitted_inputs)` (GitHub issue #408, A2).
+pub fn dispatch_synthetic_cg_mouse_event(
+    touch: &mut MacTouch,
+    kind: MacMouseEventKind,
+    subtype: i16,
+    click_count: i64,
+    position: Point<Pixels>,
+    window_height: Pixels,
+) -> (i16, Vec<PlatformInput>) {
+    if kind == MacMouseEventKind::Pressure {
+        let decision = touch.before_mouse_event(kind, subtype);
+        let mut out = Vec::new();
+        if let Some(ts) = decision.touch_session {
+            out.push(ts);
+        }
+        if !decision.swallow {
+            out.push(PlatformInput::MousePressure(gpui::MousePressureEvent {
+                pressure: if click_count >= 2 { 1.0 } else { 0.5 },
+                stage: match click_count {
+                    2 => gpui::PressureStage::Force,
+                    1 => gpui::PressureStage::Normal,
+                    _ => gpui::PressureStage::Zero,
+                },
+                position,
+                modifiers: Modifiers::default(),
+            }));
+        }
+        if let Some(end) = touch.after_mouse_event() {
+            out.push(end);
+        }
+        return (subtype, out);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateMouseEvent(
+            source: *const std::ffi::c_void,
+            mouse_type: u32,
+            mouse_cursor_position: core_graphics::geometry::CGPoint,
+            mouse_button: u32,
+        ) -> *mut std::ffi::c_void;
+        fn CGEventSetIntegerValueField(event: *mut std::ffi::c_void, field: u32, value: i64);
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+    // CoreGraphics/CGEventTypes.h
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_SUBTYPE: u32 = 7;
+
+    let (cg_type, cg_btn) = match kind {
+        MacMouseEventKind::LeftDown => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
+        MacMouseEventKind::LeftUp => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
+        MacMouseEventKind::LeftDragged => (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT),
+        MacMouseEventKind::RightDown => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
+        MacMouseEventKind::RightUp => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
+        MacMouseEventKind::OtherDown => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
+        MacMouseEventKind::Pressure => unreachable!(),
+    };
+
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let cg_point = core_graphics::geometry::CGPoint::new(
+            f32::from(position.x) as f64,
+            f32::from(position.y) as f64,
+        );
+        let cg_event = CGEventCreateMouseEvent(std::ptr::null(), cg_type, cg_point, cg_btn);
+        assert!(!cg_event.is_null(), "CGEventCreateMouseEvent returned null");
+        CGEventSetIntegerValueField(cg_event, K_CG_MOUSE_EVENT_SUBTYPE, i64::from(subtype));
+        CGEventSetIntegerValueField(cg_event, K_CG_MOUSE_EVENT_CLICK_STATE, click_count);
+        let ns_event: id = msg_send![class!(NSEvent), eventWithCGEvent: cg_event];
+        CFRelease(cg_event);
+        assert!(ns_event != nil, "NSEvent eventWithCGEvent: returned nil");
+
+        let observed_subtype = mouse_event_subtype(ns_event);
+        let native_kind = mac_mouse_event_kind(ns_event.eventType()).expect("known mouse event kind");
+        let decision = touch.before_mouse_event(native_kind, observed_subtype);
+        let mut out = Vec::new();
+        if let Some(ts) = decision.touch_session {
+            out.push(ts);
+        }
+        if !decision.swallow {
+            if let Some(ev) = platform_input_from_native(ns_event, Some(window_height)) {
+                out.push(ev);
+            }
+            if let Some(end) = touch.after_mouse_event() {
+                out.push(end);
+            }
+        }
+        let _: () = msg_send![pool, drain];
+        (observed_subtype, out)
+    }
+}
+
 extern "C" fn accepts_touch_events(_: &Object, _: Sel) -> BOOL {
     YES
 }
@@ -3169,7 +3481,6 @@ fn dispatch_touch_input(window_state: &Arc<Mutex<MacWindowState>>, input: Platfo
 }
 
 extern "C" fn handle_touch_event(this: &Object, _: Sel, native_event: id) {
-    use gpui::{PinchDown, PinchEvent, PinchMove, PinchUp};
     // NSTouchPhase: began 1, moved 2, stationary 4, ended 8, cancelled 16.
     const ANY_PHASE: u64 = u64::MAX;
     let window_state = unsafe { get_window_state(this) };
@@ -3184,94 +3495,21 @@ extern "C" fn handle_touch_event(this: &Object, _: Sel, native_event: id) {
     let count: usize = unsafe { msg_send![all, count] };
     for i in 0..count {
         let touch: id = unsafe { msg_send![all, objectAtIndex: i] };
-        // The trackpad's touches (indirect) are not fingers on the page.
         let touch_type: i64 = unsafe { msg_send![touch, type] };
-        if touch_type != 0 {
-            continue;
-        }
         let phase: u64 = unsafe { msg_send![touch, phase] };
         let identity: id = unsafe { msg_send![touch, identity] };
         let hash: usize = unsafe { msg_send![identity, hash] };
         let id = hash as i64;
         let at: NSPoint = unsafe { msg_send![touch, locationInView: this as *const Object as id] };
         let position = point(px(at.x as f32), height - px(at.y as f32));
-        let mut inputs: Vec<PlatformInput> = Vec::new();
-        {
-            let mut lock = window_state.lock();
-            let touch = &mut lock.touch;
-            match phase {
-                1 => match touch.pinch.down(id, position) {
-                    PinchDown::Single => {
-                        touch.last_position = position;
-                        touch.swallow_mouse = false;
-                        touch.mouse_seen = false;
-                        if !touch.session_open {
-                            touch.session_open = true;
-                            inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
-                                phase: TouchPhase::Started,
-                                position,
-                            }));
-                        }
-                    }
-                    PinchDown::Begin { cancelled, center } => {
-                        touch.swallow_mouse = true;
-                        if touch.session_open {
-                            touch.session_open = false;
-                            touch.end_after_mouse_up = false;
-                            inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
-                                phase: TouchPhase::Cancelled,
-                                position: cancelled.1,
-                            }));
-                        }
-                        inputs.push(PlatformInput::Pinch(PinchEvent {
-                            position: center,
-                            delta: 0.0,
-                            modifiers,
-                            phase: TouchPhase::Started,
-                        }));
-                    }
-                    PinchDown::Ignored => {}
-                },
-                2 => match touch.pinch.moved(id, position) {
-                    PinchMove::Single => touch.last_position = position,
-                    PinchMove::Update { center, delta } => inputs.push(PlatformInput::Pinch(PinchEvent {
-                        position: center,
-                        delta,
-                        modifiers,
-                        phase: TouchPhase::Moved,
-                    })),
-                    PinchMove::Ignored => {}
-                },
-                8 | 16 => match touch.pinch.up(id, position) {
-                    PinchUp::Single => {
-                        touch.last_position = position;
-                        if phase == 16 && touch.session_open {
-                            touch.session_open = false;
-                            touch.swallow_mouse = true;
-                            inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
-                                phase: TouchPhase::Cancelled,
-                                position,
-                            }));
-                        } else if touch.session_open && !touch.mouse_seen {
-                            // No mouse input was made of this touch: the session ends with the finger. (With mouse
-                            // input it ends after the release.)
-                            touch.session_open = false;
-                            inputs.push(PlatformInput::TouchSession(TouchSessionEvent {
-                                phase: TouchPhase::Ended,
-                                position,
-                            }));
-                        }
-                    }
-                    PinchUp::End { center } => inputs.push(PlatformInput::Pinch(PinchEvent {
-                        position: center,
-                        delta: 0.0,
-                        modifiers,
-                        phase: TouchPhase::Ended,
-                    })),
-                    PinchUp::Ignored => {}
-                },
-                _ => {}
-            }
+        let inputs = window_state.lock().touch.on_touch(touch_type, phase, id, position, modifiers);
+        if touch_log_enabled() {
+            eprintln!(
+                "[ibis-touch macos] nstouch type={touch_type} phase={phase} id={id} pos=({:?},{:?}) -> emitted={}",
+                position.x,
+                position.y,
+                inputs.len(),
+            );
         }
         for input in inputs {
             dispatch_touch_input(&window_state, input);

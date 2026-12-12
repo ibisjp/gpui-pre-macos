@@ -1,4 +1,5 @@
 // Modified by ibis inc. for ibisOffice (2026-10-01): re-exports `set_font_smoothing`.
+// Modified by ibis inc. for ibisOffice (2026-12-12, GitHub issue #408): re-exports `MacMouseEventKind`, `MacTouch`, `mac_mouse_event_is_a_finger`, and `dispatch_synthetic_cg_mouse_event`.
 #![cfg(target_os = "macos")]
 // Modified by ibis inc. for ibisOffice (2026-11-07): the cocoa/objc crates are deprecated in favour of objc2.
 // Moving to objc2 is a large change, so the deprecation warnings are silenced for this crate.
@@ -55,7 +56,10 @@ pub(crate) use display_link::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
-pub use window::touch_mouse_event_is_a_finger;
+pub use window::{
+    MacMouseEventKind, MacTouch, dispatch_synthetic_cg_mouse_event, mac_mouse_event_is_a_finger,
+    touch_mouse_event_is_a_finger,
+};
 
 #[cfg(feature = "font-kit")]
 pub(crate) use text_system::*;
