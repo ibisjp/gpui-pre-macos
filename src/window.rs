@@ -3,6 +3,7 @@
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0169): prevent macOS IME composition commits (`insertText:` / `setMarkedText:` / `unmarkText`) followed by `doCommandBySelector:` (such as `insertTab:`) within the same `handleEvent:` call from forwarding the original keystroke as a GPUI `KeyDown` after `marked_text_range` was cleared.
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): in `MacWindow::complete_ime_composition`, prefer `[native_view inputContext]` over `[NSTextInputContext currentInputContext]` so `discardMarkedText` still reaches this view's input context during window deactivation.
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0214 D40): disable macOS native window tabbing (`NSWindow.allowsAutomaticWindowTabbing = NO` and `NSWindowTabbingMode::Disallowed`) via a single helper so ibisOffice's custom desktop tabs never collide with AppKit native tabs even when System Settings "Prefer tabs when opening documents" is set to Always.
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0214 Q20): enforce `app_owns_titlebar_drag` in `mouseDownCanMoveWindow` alongside `_opaqueRectForWindowMoveWhenInTitlebar`, release the window state mutex before AppKit's modal `performWindowDragWithEvent:` in `MacWindow::start_window_move`, and fall back to `last_left_mouse_down_event` when `currentEvent` is not a left mouse down/drag event so empty-titlebar dragging and in-titlebar tab reordering stay cleanly separated.
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -356,6 +357,10 @@ unsafe fn build_classes() {
                 sel!(_opaqueRectForWindowMoveWhenInTitlebar),
                 opaque_rect_for_window_move_when_in_titlebar
                     as extern "C" fn(&Object, Sel) -> NSRect,
+            );
+            decl.add_method(
+                sel!(mouseDownCanMoveWindow),
+                mouse_down_can_move_window as extern "C" fn(&Object, Sel) -> BOOL,
             );
 
             decl.add_method(
@@ -2288,16 +2293,34 @@ impl PlatformWindow for MacWindow {
     }
 
     fn start_window_move(&self) {
-        let this = self.0.lock();
-        if this.simple_fullscreen_state.is_some() {
-            return;
-        }
-        let window = this.native_window;
+        let (window, last_down) = {
+            let this = self.0.lock();
+            if this.simple_fullscreen_state.is_some() {
+                return;
+            }
+            (this.native_window, this.last_left_mouse_down_event.clone())
+        };
 
         unsafe {
             let app = NSApplication::sharedApplication(nil);
-            let event: id = msg_send![app, currentEvent];
-            let _: () = msg_send![window, performWindowDragWithEvent: event];
+            let current_event: id = msg_send![app, currentEvent];
+            let current_type = if current_event != nil {
+                Some(current_event.eventType())
+            } else {
+                None
+            };
+            let drag_event = match choose_window_drag_event_source(current_type, last_down.is_some())
+            {
+                WindowDragEventSource::CurrentEvent => current_event,
+                WindowDragEventSource::LastLeftMouseDown => last_down
+                    .as_ref()
+                    .map(|ev| Retained::as_ptr(ev) as id)
+                    .unwrap_or(nil),
+                WindowDragEventSource::None => nil,
+            };
+            if drag_event != nil {
+                let _: () = msg_send![window, performWindowDragWithEvent: drag_event];
+            }
         }
     }
 
@@ -4180,6 +4203,38 @@ extern "C" fn accepts_first_mouse(this: &Object, _: Sel, _: id) -> BOOL {
     YES
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowDragEventSource {
+    CurrentEvent,
+    LastLeftMouseDown,
+    None,
+}
+
+fn choose_window_drag_event_source(
+    current_type: Option<NSEventType>,
+    has_last_down: bool,
+) -> WindowDragEventSource {
+    match current_type {
+        Some(NSEventType::NSLeftMouseDown | NSEventType::NSLeftMouseDragged) => {
+            WindowDragEventSource::CurrentEvent
+        }
+        _ if has_last_down => WindowDragEventSource::LastLeftMouseDown,
+        _ => WindowDragEventSource::None,
+    }
+}
+
+fn opaque_rect_for_window_move(app_owns_titlebar_drag: bool, bounds: NSRect) -> NSRect {
+    if app_owns_titlebar_drag {
+        bounds
+    } else {
+        NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.))
+    }
+}
+
+fn allow_system_titlebar_move(app_owns_titlebar_drag: bool) -> bool {
+    !app_owns_titlebar_drag
+}
+
 // Reports which region of the view AppKit should treat as app-owned titlebar content
 // (rather than a system-owned window-move region). When `app_owns_titlebar_drag` is
 // true, we claim the entire view so AppKit neither drags the window from the titlebar
@@ -4189,13 +4244,19 @@ extern "C" fn accepts_first_mouse(this: &Object, _: Sel, _: id) -> BOOL {
 // This is independent of `NSWindow.isMovable`, so the Window-menu tiling items stay
 // enabled regardless.
 extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &Object, _: Sel) -> NSRect {
-    let zero_rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
     let window_state = unsafe { get_window_state(this) };
     let app_owns_titlebar_drag = window_state.as_ref().lock().app_owns_titlebar_drag;
-    if app_owns_titlebar_drag {
-        unsafe { msg_send![this, bounds] }
+    let bounds: NSRect = unsafe { msg_send![this, bounds] };
+    opaque_rect_for_window_move(app_owns_titlebar_drag, bounds)
+}
+
+extern "C" fn mouse_down_can_move_window(this: &Object, _: Sel) -> BOOL {
+    let window_state = unsafe { get_window_state(this) };
+    let app_owns_titlebar_drag = window_state.as_ref().lock().app_owns_titlebar_drag;
+    if allow_system_titlebar_move(app_owns_titlebar_drag) {
+        YES
     } else {
-        zero_rect
+        NO
     }
 }
 
@@ -4756,5 +4817,47 @@ mod tests {
             disallow_native_window_tabbing(nil, marker);
         }
         assert!(!Objc2NSWindow::allowsAutomaticWindowTabbing(marker));
+    }
+
+    #[test]
+    fn k0214_q20_app_owns_titlebar_drag_disables_system_move_and_claims_opaque_rect() {
+        let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1280., 800.));
+        let owned = opaque_rect_for_window_move(true, bounds);
+        assert_eq!(owned.size.width, 1280.);
+        assert_eq!(owned.size.height, 800.);
+        assert!(!allow_system_titlebar_move(true));
+
+        let system = opaque_rect_for_window_move(false, bounds);
+        assert_eq!(system.size.width, 0.);
+        assert_eq!(system.size.height, 0.);
+        assert!(allow_system_titlebar_move(false));
+    }
+
+    #[test]
+    fn k0214_q20_choose_window_drag_event_source_prefers_left_drag_and_falls_back_to_last_down() {
+        assert_eq!(
+            choose_window_drag_event_source(Some(NSEventType::NSLeftMouseDown), false),
+            WindowDragEventSource::CurrentEvent
+        );
+        assert_eq!(
+            choose_window_drag_event_source(Some(NSEventType::NSLeftMouseDragged), true),
+            WindowDragEventSource::CurrentEvent
+        );
+        assert_eq!(
+            choose_window_drag_event_source(Some(NSEventType::NSMouseMoved), true),
+            WindowDragEventSource::LastLeftMouseDown
+        );
+        assert_eq!(
+            choose_window_drag_event_source(None, true),
+            WindowDragEventSource::LastLeftMouseDown
+        );
+        assert_eq!(
+            choose_window_drag_event_source(Some(NSEventType::NSMouseMoved), false),
+            WindowDragEventSource::None
+        );
+        assert_eq!(
+            choose_window_drag_event_source(None, false),
+            WindowDragEventSource::None
+        );
     }
 }
