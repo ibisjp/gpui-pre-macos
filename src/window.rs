@@ -2,6 +2,7 @@
 // Modified by ibis inc. for ibisOffice (2026-12-12, GitHub issue #408): extract `MacTouch` state transitions and `MacMouseEventKind` classifier into testable functions, prevent stale touch session / swallow state from affecting subsequent trackpad clicks, add opt-in `IBIS_TOUCH_LOG=1` diagnostic logging, and expose synthetic `CGEvent`->`NSEvent` classification helper for tests.
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0169): prevent macOS IME composition commits (`insertText:` / `setMarkedText:` / `unmarkText`) followed by `doCommandBySelector:` (such as `insertTab:`) within the same `handleEvent:` call from forwarding the original keystroke as a GPUI `KeyDown` after `marked_text_range` was cleared.
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): in `MacWindow::complete_ime_composition`, prefer `[native_view inputContext]` over `[NSTextInputContext currentInputContext]` so `discardMarkedText` still reaches this view's input context during window deactivation.
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0214 D40): disable macOS native window tabbing (`NSWindow.allowsAutomaticWindowTabbing = NO` and `NSWindowTabbingMode::Disallowed`) via a single helper so ibisOffice's custom desktop tabs never collide with AppKit native tabs even when System Settings "Prefer tabs when opening documents" is set to Always.
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -62,7 +63,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSBeep, NSButton as Objc2NSButton, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSPasteboardWriting, NSTrackingArea,
     NSTrackingAreaOptions, NSView as Objc2NSView, NSWindow as Objc2NSWindow,
-    NSWindowButton as Objc2NSWindowButton, NSWorkspace,
+    NSWindowButton as Objc2NSWindowButton, NSWindowTabbingMode, NSWorkspace,
 };
 use objc2_foundation::{NSPoint as Objc2NSPoint, NSRect as Objc2NSRect, NSURL};
 use parking_lot::Mutex;
@@ -120,6 +121,26 @@ const NSDragOperationCopy: NSDragOperation = 1;
 const NSDragOperationMove: NSDragOperation = 16;
 const NSDRAGGING_CONTEXT_OUTSIDE_APPLICATION: NSInteger = 0;
 const NSDRAGGING_CONTEXT_WITHIN_APPLICATION: NSInteger = 1;
+/// K0214 D40: disable AppKit's automatic window tabbing class-wide so macOS neither injects
+/// native tab items into the Window menu nor merges windows under "Prefer tabs: Always".
+pub(crate) fn disable_automatic_window_tabbing(marker: MainThreadMarker) {
+    Objc2NSWindow::setAllowsAutomaticWindowTabbing(false, marker);
+}
+
+/// K0214 D40: disallow macOS native window tabbing on a specific `NSWindow` (and clear any
+/// tabbing identifier) so custom desktop tabs never collide with AppKit native tabs.
+unsafe fn disallow_native_window_tabbing(native_window: id, marker: MainThreadMarker) {
+    disable_automatic_window_tabbing(marker);
+    if native_window.is_null() {
+        return;
+    }
+    // SAFETY: `native_window` is a live `NSWindow` / `NSPanel` created on the main thread.
+    let window = unsafe { &*native_window.cast::<Objc2NSWindow>() };
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let _: () = unsafe { msg_send![native_window, setTabbingIdentifier: nil] };
+}
+
+#[allow(dead_code)]
 #[derive(PartialEq)]
 pub enum UserTabbingPreference {
     Never,
@@ -1022,7 +1043,7 @@ impl MacWindow {
             show,
             display_id,
             window_min_size,
-            tabbing_identifier,
+            tabbing_identifier: _,
             ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
@@ -1034,12 +1055,7 @@ impl MacWindow {
         unsafe {
             let pool = NSAutoreleasePool::new(nil);
 
-            let allows_automatic_window_tabbing = tabbing_identifier.is_some();
-            if allows_automatic_window_tabbing {
-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: YES];
-            } else {
-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: NO];
-            }
+            disable_automatic_window_tabbing(marker);
 
             let mut style_mask;
             if let Some(titlebar) = titlebar.as_ref() {
@@ -1279,13 +1295,6 @@ impl MacWindow {
                         native_window.setAcceptsMouseMovedEvents_(NO);
                         add_mouse_tracking_area(tracking_view);
                     }
-
-                    if let Some(tabbing_identifier) = tabbing_identifier {
-                        let tabbing_id = ns_string(tabbing_identifier.as_str());
-                        let _: () = msg_send![native_window, setTabbingIdentifier: tabbing_id];
-                    } else {
-                        let _: () = msg_send![native_window, setTabbingIdentifier:nil];
-                    }
                 }
                 // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
                 // for exhaustiveness.
@@ -1319,35 +1328,8 @@ impl MacWindow {
                 }
             }
 
-            if allows_automatic_window_tabbing
-                && !main_window.is_null()
-                && main_window != native_window
-            {
-                let main_window_is_fullscreen = main_window
-                    .styleMask()
-                    .contains(NSWindowStyleMask::NSFullScreenWindowMask);
-                let user_tabbing_preference = Self::get_user_tabbing_preference()
-                    .unwrap_or(UserTabbingPreference::InFullScreen);
-                let should_add_as_tab = user_tabbing_preference == UserTabbingPreference::Always
-                    || user_tabbing_preference == UserTabbingPreference::InFullScreen
-                        && main_window_is_fullscreen;
-
-                if should_add_as_tab {
-                    let main_window_can_tab: BOOL =
-                        msg_send![main_window, respondsToSelector: sel!(addTabbedWindow:ordered:)];
-                    let main_window_visible: BOOL = msg_send![main_window, isVisible];
-
-                    if main_window_can_tab == YES && main_window_visible == YES {
-                        let _: () = msg_send![main_window, addTabbedWindow: native_window ordered: NSWindowOrderingMode::NSWindowAbove];
-
-                        // Ensure the window is visible immediately after adding the tab, since the tab bar is updated with a new entry at this point.
-                        // Note: Calling orderFront here can break fullscreen mode (makes fullscreen windows exit fullscreen), so only do this if the main window is not fullscreen.
-                        if !main_window_is_fullscreen {
-                            let _: () = msg_send![native_window, orderFront: nil];
-                        }
-                    }
-                }
-            }
+            // K0214 D40: disallow macOS native window tabbing on every created window.
+            disallow_native_window_tabbing(native_window, marker);
 
             if focus && show {
                 native_window.makeKeyAndOrderFront_(nil);
@@ -1408,6 +1390,7 @@ impl MacWindow {
         }
     }
 
+    #[allow(dead_code)]
     pub fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
         unsafe {
             let defaults: id = NSUserDefaults::standardUserDefaults();
@@ -1571,21 +1554,12 @@ impl PlatformWindow for MacWindow {
         }
     }
 
-    fn set_tabbing_identifier(&self, tabbing_identifier: Option<String>) {
+    fn set_tabbing_identifier(&self, _tabbing_identifier: Option<String>) {
+        // K0214 D40: macOS native window tabbing stays disallowed regardless of caller requests.
         let native_window = self.0.lock().native_window;
-        unsafe {
-            let allows_automatic_window_tabbing = tabbing_identifier.is_some();
-            if allows_automatic_window_tabbing {
-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: YES];
-            } else {
-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: NO];
-            }
-
-            if let Some(tabbing_identifier) = tabbing_identifier {
-                let tabbing_id = ns_string(tabbing_identifier.as_str());
-                let _: () = msg_send![native_window, setTabbingIdentifier: tabbing_id];
-            } else {
-                let _: () = msg_send![native_window, setTabbingIdentifier:nil];
+        if let Some(marker) = MainThreadMarker::new() {
+            unsafe {
+                disallow_native_window_tabbing(native_window, marker);
             }
         }
     }
@@ -4756,5 +4730,31 @@ mod tests {
         );
         d.record_do_command_handled(true);
         assert_eq!(d.finish(true), Some(true));
+    }
+
+    #[test]
+    fn k0214_d40_disallowed_tabbing_mode_is_appkit_disallowed() {
+        // AppKit's NSWindowTabbingModeDisallowed == 2 (Automatic = 0, Preferred = 1, Disallowed = 2).
+        assert_eq!(NSWindowTabbingMode::Disallowed.0, 2);
+    }
+
+    #[test]
+    fn k0214_d40_disable_automatic_window_tabbing_clears_class_flag_and_handles_null() {
+        // SAFETY: `NSWindow.allowsAutomaticWindowTabbing` is a class-level flag backed by
+        // NSUserDefaults/AppKit state; we test both toggling it from `true` -> `false` and the
+        // null-window guard in `disallow_native_window_tabbing`.
+        let marker = MainThreadMarker::new()
+            .unwrap_or_else(|| unsafe { MainThreadMarker::new_unchecked() });
+        Objc2NSWindow::setAllowsAutomaticWindowTabbing(true, marker);
+        assert!(Objc2NSWindow::allowsAutomaticWindowTabbing(marker));
+
+        disable_automatic_window_tabbing(marker);
+        assert!(!Objc2NSWindow::allowsAutomaticWindowTabbing(marker));
+
+        // Null window guard must keep the class flag false without crashing.
+        unsafe {
+            disallow_native_window_tabbing(nil, marker);
+        }
+        assert!(!Objc2NSWindow::allowsAutomaticWindowTabbing(marker));
     }
 }

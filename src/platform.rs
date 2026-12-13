@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0214 D40): disable AppKit's automatic window tabbing (`NSWindow.allowsAutomaticWindowTabbing = NO`) during `MacPlatform::new` and `did_finish_launching` before any Window menu or NSWindow is initialized.
 use crate::{
     BoolExt, MacActivity, MacDispatcher, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
     MacWindow, events::key_to_native, ns_string, pasteboard::Pasteboard, renderer,
@@ -289,6 +290,7 @@ mod menu_actions_tests {
 impl MacPlatform {
     pub fn new(headless: bool) -> Self {
         let marker = MainThreadMarker::new().expect("Mac platform not created on main thread");
+        crate::window::disable_automatic_window_tabbing(marker);
         let dispatcher = Arc::new(MacDispatcher::new());
 
         #[cfg(feature = "font-kit")]
@@ -1581,6 +1583,9 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     unsafe {
         let app: id = msg_send![APP_CLASS, sharedApplication];
         app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        if let Some(marker) = MainThreadMarker::new() {
+            crate::window::disable_automatic_window_tabbing(marker);
+        }
 
         let notification_center: *mut Object =
             msg_send![class!(NSNotificationCenter), defaultCenter];
