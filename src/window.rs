@@ -1,6 +1,7 @@
 // Modified by ibis inc. for ibisOffice (2026-10-21): use a fixed `GPUIContentView` subclass with `accesskit_macos::Adapter` instead of `SubclassingAdapter::for_window` so AppKit's KVO subclass on `nextResponder` (used by Touch Bar) is not clobbered on teardown (GitHub issue #17, contributed by uchidama under CLA: https://github.com/ibisjp/ibis-office/issues/17#issuecomment-6301723328).
 // Modified by ibis inc. for ibisOffice (2026-12-12, GitHub issue #408): extract `MacTouch` state transitions and `MacMouseEventKind` classifier into testable functions, prevent stale touch session / swallow state from affecting subsequent trackpad clicks, add opt-in `IBIS_TOUCH_LOG=1` diagnostic logging, and expose synthetic `CGEvent`->`NSEvent` classification helper for tests.
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0169): prevent macOS IME composition commits (`insertText:` / `setMarkedText:` / `unmarkText`) followed by `doCommandBySelector:` (such as `insertTab:`) within the same `handleEvent:` call from forwarding the original keystroke as a GPUI `KeyDown` after `marked_text_range` was cleared.
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0168): in `MacWindow::complete_ime_composition`, prefer `[native_view inputContext]` over `[NSTextInputContext currentInputContext]` so `discardMarkedText` still reaches this view's input context during window deactivation.
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -2220,14 +2221,22 @@ impl PlatformWindow for MacWindow {
 
     // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): asks macOS `NSTextInputContext` to end
     // the active composition before focus moves, returning any text delivered synchronously via `insertText:`.
+    // Prefer this view's `inputContext` so `discardMarkedText` still reaches IMK during window deactivation
+    // when `[NSTextInputContext currentInputContext]` has already become `nil`.
     fn complete_ime_composition(&self) -> Option<String> {
-        {
+        let native_view = {
             let mut lock = self.0.lock();
             lock.ime_completing = true;
             lock.ime_completed_text = None;
-        }
+            lock.native_view
+        };
         unsafe {
-            let input_context: id = msg_send![class!(NSTextInputContext), currentInputContext];
+            let view_ctx: id = msg_send![native_view.as_ptr(), inputContext];
+            let input_context: id = if !view_ctx.is_null() {
+                view_ctx
+            } else {
+                msg_send![class!(NSTextInputContext), currentInputContext]
+            };
             if !input_context.is_null() {
                 let _: () = msg_send![input_context, discardMarkedText];
             }
