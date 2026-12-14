@@ -3,6 +3,7 @@
 // Modified by ibis inc. for ibisOffice (2026-10-11): `layout_line` keeps the sized CTFont of each (font, size), instead of creating one for every line.
 // Modified by ibis inc. for ibisOffice (2026-10-01): `set_font_smoothing` turns CoreGraphics' font smoothing (which thickens glyph stems) off for the glyphs rasterized after it.
 // Modified by ibis inc. for ibisOffice (2026-10-20): bold or italic asked of a family without that face (Japanese fonts) is drawn emboldened (filled and outlined) or slanted (through the font's matrix), fallback fonts too.
+// Modified by ibis inc. for ibisOffice (2026-12-15): implemented `PlatformTextSystem::font_variations` via CoreText `CTFontCopyVariation` (K0192).
 // Modified by masanork and ibis inc. for ibisOffice (2026-11-18): a configured administrative fallback (追加文字行政事務標準明朝) is assigned to the supplementary private-use characters directly, where CoreText's cascade chose LastResort (#251; masanork's change, taken with the author's agreement to the CLA).
 use anyhow::anyhow;
 use cocoa::appkit::CGFloat;
@@ -395,6 +396,14 @@ impl PlatformTextSystem for MacTextSystem {
 
     fn synthetic_style(&self, font_id: FontId) -> (bool, bool) {
         self.0.read().synthetic_style(font_id)
+    }
+
+    fn font_variations(&self, font_id: FontId) -> Vec<([u8; 4], f32)> {
+        let state = self.0.read();
+        let Some(font) = state.fonts.get(font_id.0) else {
+            return Vec::new();
+        };
+        ct_font_variations(font.native_font().as_concrete_TypeRef())
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -1278,6 +1287,135 @@ mod tests {
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
     }
+
+    #[test]
+    fn test_font_variations_variable_and_static_fonts() {
+        use gpui::{Font, FontId, FontWeight};
+
+        let fonts = MacTextSystem::new();
+
+        // Static font returns empty variations for both Regular and Bold.
+        let helv_reg = fonts.font_id(&font("Helvetica")).unwrap();
+        let helv_bold = fonts
+            .font_id(&Font {
+                weight: FontWeight::BOLD,
+                ..font("Helvetica")
+            })
+            .unwrap();
+        assert!(fonts.font_variations(helv_reg).is_empty());
+        assert!(fonts.font_variations(helv_bold).is_empty());
+
+        // Out-of-bounds FontId safely returns empty without panicking.
+        assert!(fonts.font_variations(FontId(999_999)).is_empty());
+
+        // macOS built-in OpenType variable font: STIX Two Text (wght 400..700).
+        if let Ok(stix_reg) = fonts.font_id(&font("STIX Two Text")) {
+            let stix_bold = fonts
+                .font_id(&Font {
+                    weight: FontWeight::BOLD,
+                    ..font("STIX Two Text")
+                })
+                .unwrap();
+            assert_ne!(stix_reg, stix_bold);
+            let bold_vars = fonts.font_variations(stix_bold);
+            let bold_wght = bold_vars
+                .iter()
+                .find(|(tag, _)| tag == b"wght")
+                .map(|(_, v)| *v);
+            assert!(
+                bold_wght.is_some_and(|w| w >= 700.0),
+                "expected STIX Two Text Bold wght >= 700, got {bold_vars:?}"
+            );
+            let reg_vars = fonts.font_variations(stix_reg);
+            let reg_wght = reg_vars
+                .iter()
+                .find(|(tag, _)| tag == b"wght")
+                .map(|(_, v)| *v)
+                .unwrap_or(400.0);
+            assert!(
+                bold_wght.unwrap() > reg_wght,
+                "expected Bold wght > Regular wght ({bold_vars:?} vs {reg_vars:?})"
+            );
+        }
+
+        // macOS system UI variable font (.AppleSystemUIFont / SFNS).
+        let sys_reg = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let sys_bold = fonts
+            .font_id(&Font {
+                weight: FontWeight::BOLD,
+                ..font(".SystemUIFont")
+            })
+            .unwrap();
+        assert_ne!(sys_reg, sys_bold);
+        let sys_bold_vars = fonts.font_variations(sys_bold);
+        let sys_bold_wght = sys_bold_vars
+            .iter()
+            .find(|(tag, _)| tag == b"wght")
+            .map(|(_, v)| *v);
+        assert!(
+            sys_bold_wght.is_some_and(|w| w >= 700.0),
+            "expected .SystemUIFont Bold wght >= 700, got {sys_bold_vars:?}"
+        );
+
+        // macOS AAT variable font: Skia.
+        if let Ok(skia_bold) = fonts.font_id(&Font {
+            weight: FontWeight::BOLD,
+            ..font("Skia")
+        }) {
+            let skia_vars = fonts.font_variations(skia_bold);
+            assert!(
+                skia_vars.iter().any(|(tag, _)| tag == b"wght"),
+                "expected Skia Bold to expose wght axis, got {skia_vars:?}"
+            );
+        }
+    }
+}
+
+/// The axis values (`wght`, `wdth`, ...) of `font` when it is an instance of a variable font,
+/// read from CoreText's `CTFontCopyVariation` dictionary; empty for a static font or a variable
+/// font at its default coordinates (modified by ibis inc., K0192).
+fn ct_font_variations(font: core_text::font::CTFontRef) -> Vec<([u8; 4], f32)> {
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    unsafe extern "C" {
+        fn CTFontCopyVariation(font: core_text::font::CTFontRef) -> CFDictionaryRef;
+    }
+    let dict_ref = unsafe { CTFontCopyVariation(font) };
+    if dict_ref.is_null() {
+        return Vec::new();
+    }
+    // `CTFontCopyVariation` follows the Create Rule (caller owns the returned dictionary).
+    let dict: CFDictionary<CFType, CFType> =
+        unsafe { CFDictionary::wrap_under_create_rule(dict_ref) };
+    let (keys, values) = dict.get_keys_and_values();
+    let mut out = Vec::with_capacity(keys.len());
+    for (key_ptr, val_ptr) in keys.into_iter().zip(values.into_iter()) {
+        if key_ptr.is_null() || val_ptr.is_null() {
+            continue;
+        }
+        let key = unsafe { CFType::wrap_under_get_rule(key_ptr) };
+        let val = unsafe { CFType::wrap_under_get_rule(val_ptr) };
+        let Some(tag_num) = key.downcast::<CFNumber>() else {
+            continue;
+        };
+        let Some(val_num) = val.downcast::<CFNumber>() else {
+            continue;
+        };
+        let Some(tag_i64) = tag_num.to_i64() else {
+            continue;
+        };
+        let Ok(tag_u32) = u32::try_from(tag_i64) else {
+            continue;
+        };
+        let Some(val_f64) = val_num.to_f64() else {
+            continue;
+        };
+        if !val_f64.is_finite() {
+            continue;
+        }
+        out.push((tag_u32.to_be_bytes(), val_f64 as f32));
+    }
+    out.sort_by_key(|(tag, _)| *tag);
+    out
 }
 
 /// The index of the font with PostScript name `name` in the font file `read` reads from (0 for a file of one font, and for a name that is not found in a collection)
