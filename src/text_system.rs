@@ -4,6 +4,7 @@
 // Modified by ibis inc. for ibisOffice (2026-10-01): `set_font_smoothing` turns CoreGraphics' font smoothing (which thickens glyph stems) off for the glyphs rasterized after it.
 // Modified by ibis inc. for ibisOffice (2026-10-20): bold or italic asked of a family without that face (Japanese fonts) is drawn emboldened (filled and outlined) or slanted (through the font's matrix), fallback fonts too.
 // Modified by ibis inc. for ibisOffice (2026-12-15): implemented `PlatformTextSystem::font_variations` via CoreText `CTFontCopyVariation` (K0192).
+// Modified by ibis inc. for ibisOffice (2026-12-16): set `kCTParagraphStyleSpecifierBaseWritingDirection = kCTWritingDirectionLeftToRight` instead of `kCTTypesetterOptionForcedEmbeddingLevel = 0` so UBA shapes RTL runs (Arabic joining/ligatures, Hebrew visual order) while keeping LTR paragraph run order, and preserve each glyph's true UTF-8 string index (K0129).
 // Modified by masanork and ibis inc. for ibisOffice (2026-11-18): a configured administrative fallback (追加文字行政事務標準明朝) is assigned to the supplementary private-use characters directly, where CoreText's cascade chose LastResort (#251; masanork's change, taken with the author's agreement to the CLA).
 use anyhow::anyhow;
 use cocoa::appkit::CGFloat;
@@ -29,7 +30,7 @@ use core_text::{
         kCTFontWidthTrait,
     },
     line::CTLine,
-    string_attributes::{kCTFontAttributeName, kCTKernAttributeName},
+    string_attributes::{kCTFontAttributeName, kCTKernAttributeName, kCTParagraphStyleAttributeName},
 };
 use font_kit::{
     font::Font as FontKitFont,
@@ -930,7 +931,7 @@ impl MacTextSystemState {
             }
         }
         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
-        let line = left_to_right_line(&string);
+        let line = left_to_right_line(&mut string);
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
@@ -971,32 +972,27 @@ impl MacTextSystemState {
                     &mut runs.last_mut().unwrap().glyphs
                 }
             };
-            // The text index each glyph shows (UTF-8). A run of right to left text has its glyphs in the order they are drawn, left to right, so the indices go down along it: they are put in the order
-            // of the text instead, as DirectWrite's cluster order does for the Windows text system (the app works out where each character is from `x_for_index`, which takes the first glyph whose
-            // index reaches the one asked for; with indices going down every character of a right to left word had the same place and no width) (modified by ibis inc.).
-            let mut utf8_indices: Vec<usize> = Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0));
-            for &glyph_utf16_ix in run.string_indices().iter() {
+            // Preserve each glyph's true UTF-8 string index from CoreText (`run.string_indices()`).
+            // For RTL runs CoreText returns glyphs in visual left-to-right order with descending string
+            // indices, matching `CosmicTextSystem` and keeping `(glyph.id, position, index)` aligned for
+            // PDF glyph-to-text mapping, cluster widths, and wrapping (modified by ibis inc., K0129).
+            for ((&glyph_id, position), &glyph_utf16_ix) in run
+                .glyphs()
+                .iter()
+                .zip(run.positions().iter())
+                .zip(run.string_indices().iter())
+            {
                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
                 if ix_converter.utf16_ix > glyph_utf16_ix {
                     // We cannot reuse current index converter, as it can only seek forward. Restart the search.
                     ix_converter = StringIndexConverter::new(text);
                 }
                 ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
-                utf8_indices.push(ix_converter.utf8_ix);
-            }
-            if utf8_indices.len() > 1 && utf8_indices.first() > utf8_indices.last() {
-                utf8_indices.reverse();
-            }
-            for ((&glyph_id, position), utf8_ix) in run
-                .glyphs()
-                .iter()
-                .zip(run.positions().iter())
-                .zip(utf8_indices)
-            {
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
-                    position: point(position.x as f32, position.y as f32).map(px),
-                    index: utf8_ix,
+                    // CoreText positions use y-up; GPUI uses y-down (matching DirectWrite `-ascenderOffset` and CosmicText `-y_offset`, modified by ibis inc., K0129).
+                    position: point(position.x as f32, -position.y as f32).map(px),
+                    index: ix_converter.utf8_ix,
                     is_emoji: self.is_emoji(font_id),
                 });
             }
@@ -1520,33 +1516,173 @@ fn sfnt_of_tables(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, index: u32, ta
     Some(out)
 }
 
-/// The CTLine of `string` laid out as a line of text whose paragraph runs left to right whatever its first strong character is (modified by ibis inc.): `CTLine::new_with_attributed_string` takes
-/// the base direction from the first strong character, so a line of Hebrew and English words had its runs in the right to left order, as the text system of Windows (DirectWrite, reading direction
-/// left to right) does not. The app places the pieces of a right to left paragraph itself (`ibis-office-render` `visual_segments`) from the glyphs' places in the order of the text, so the text
-/// systems of every platform give the runs in the order of the text, each run of right to left letters reversed inside itself.
-fn left_to_right_line(string: &CFMutableAttributedString) -> CTLine {
-    use core_foundation::{base::CFRelease, dictionary::CFDictionary};
-    use core_text::line::CTLineRef;
+/// The CTLine of `string` laid out with LTR paragraph base direction whatever its first strong character is (modified by ibis inc., K0129):
+/// `CTLine::new_with_attributed_string` without a base direction infers direction from the first strong character (UBA P2/P3), reversing the run
+/// order of a line starting with Hebrew/Arabic followed by Latin. Setting `kCTParagraphStyleSpecifierBaseWritingDirection = kCTWritingDirectionLeftToRight`
+/// fixes the paragraph base direction to LTR (matching DirectWrite's `DWRITE_READING_DIRECTION_LEFT_TO_RIGHT`) while keeping UBA active so each RTL run
+/// still shapes right-to-left (Arabic cursive joining, `لا` ligatures, Hebrew visual order). Using `kCTTypesetterOptionForcedEmbeddingLevel = 0`
+/// instead disabled UBA altogether and reversed every Arabic/Hebrew word.
+fn left_to_right_line(string: &mut CFMutableAttributedString) -> CTLine {
+    const K_CT_PARAGRAPH_STYLE_SPECIFIER_BASE_WRITING_DIRECTION: u32 = 13;
+    const K_CT_WRITING_DIRECTION_LEFT_TO_RIGHT: i8 = 0;
+
     #[repr(C)]
-    struct OpaqueTypesetter(std::ffi::c_void);
-    type TypesetterRef = *const OpaqueTypesetter;
-    unsafe extern "C" {
-        static kCTTypesetterOptionForcedEmbeddingLevel: core_foundation::string::CFStringRef;
-        fn CTTypesetterCreateWithAttributedStringAndOptions(string: core_foundation::attributed_string::CFAttributedStringRef, options: core_foundation::dictionary::CFDictionaryRef) -> TypesetterRef;
-        fn CTTypesetterCreateLine(typesetter: TypesetterRef, range: CFRange) -> CTLineRef;
+    struct CTParagraphStyleSetting {
+        spec: u32,
+        value_size: usize,
+        value: *const std::ffi::c_void,
     }
-    unsafe {
-        let key = CFString::wrap_under_get_rule(kCTTypesetterOptionForcedEmbeddingLevel);
-        let options = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFNumber::from(0i32).as_CFType())]);
-        let typesetter = CTTypesetterCreateWithAttributedStringAndOptions(string.as_concrete_TypeRef(), options.as_concrete_TypeRef());
-        if typesetter.is_null() {
-            return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+
+    unsafe extern "C" {
+        fn CTParagraphStyleCreate(
+            settings: *const CTParagraphStyleSetting,
+            setting_count: usize,
+        ) -> core_foundation::base::CFTypeRef;
+    }
+
+    let len = string.char_len();
+    if len > 0 {
+        thread_local! {
+            static LTR_PARAGRAPH_STYLE: Option<CFType> = {
+                let direction = K_CT_WRITING_DIRECTION_LEFT_TO_RIGHT;
+                let setting = CTParagraphStyleSetting {
+                    spec: K_CT_PARAGRAPH_STYLE_SPECIFIER_BASE_WRITING_DIRECTION,
+                    value_size: std::mem::size_of::<i8>(),
+                    value: (&direction as *const i8).cast(),
+                };
+                unsafe {
+                    let style_ref = CTParagraphStyleCreate(&setting, 1);
+                    (!style_ref.is_null()).then(|| CFType::wrap_under_create_rule(style_ref))
+                }
+            };
         }
-        let line = CTTypesetterCreateLine(typesetter, CFRange::init(0, string.char_len()));
-        CFRelease(typesetter as *const _);
-        if line.is_null() {
-            return CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        LTR_PARAGRAPH_STYLE.with(|style| {
+            if let Some(style) = style {
+                unsafe {
+                    string.set_attribute(
+                        CFRange::init(0, len),
+                        kCTParagraphStyleAttributeName,
+                        style,
+                    );
+                }
+            }
+        });
+    }
+    CTLine::new_with_attributed_string(string.as_concrete_TypeRef())
+}
+
+#[cfg(test)]
+mod k0129_rtl_shaping_tests {
+    use super::*;
+    use gpui::{FontRun, PlatformTextSystem, font, px};
+
+    fn shape(text: &str) -> LineLayout {
+        let ts = MacTextSystem::new();
+        let fid = ts.font_id(&font("Arial")).unwrap_or_else(|_| ts.font_id(&font("Helvetica")).unwrap());
+        ts.layout_line(text, px(12.0), &[FontRun { len: text.len(), font_id: fid }])
+    }
+
+    #[test]
+    fn arabic_word_shapes_rtl_with_true_indices_and_joined_width() {
+        let text = "مرحبا";
+        let layout = shape(text);
+        let glyphs: Vec<&ShapedGlyph> = layout.runs.iter().flat_map(|r| &r.glyphs).collect();
+        assert_eq!(glyphs.len(), 5, "مرحبا shapes into 5 glyphs");
+        // Visual left-to-right order: ا (byte 8) on the left, م (byte 0) on the right.
+        let indices: Vec<usize> = glyphs.iter().map(|g| g.index).collect();
+        assert_eq!(indices, vec![8, 6, 4, 2, 0], "RTL glyphs keep true descending UTF-8 indices");
+        for pair in glyphs.windows(2) {
+            assert!(pair[0].position.x < pair[1].position.x, "glyph x increases left-to-right");
         }
-        CTLine::wrap_under_create_rule(line)
+        // Joined width of Arial 12pt مرحبا is ~22.63 pt (Word 365: 22.61 pt), not unjoined/forced-LTR 21.69 pt.
+        let w = f32::from(layout.width);
+        assert!((w - 22.63).abs() < 0.5, "joined Arabic width should be ~22.63 pt, got {w}");
+    }
+
+    #[test]
+    fn arabic_lam_alef_forms_single_ligature_glyph() {
+        let text = "لا";
+        let layout = shape(text);
+        let glyphs: Vec<&ShapedGlyph> = layout.runs.iter().flat_map(|r| &r.glyphs).collect();
+        assert_eq!(glyphs.len(), 1, "لا must form a 1-glyph ligature, got {glyphs:?}");
+        assert_eq!(glyphs[0].index, 0);
+        let w = f32::from(layout.width);
+        assert!((w - 6.53).abs() < 0.5, "لا ligature width should be ~6.53 pt, got {w}");
+    }
+
+    #[test]
+    fn mixed_hebrew_and_latin_keeps_ltr_paragraph_run_order_and_rtl_words() {
+        let text = "שלום abc עולם";
+        let layout = shape(text);
+        let glyphs: Vec<&ShapedGlyph> = layout.runs.iter().flat_map(|r| &r.glyphs).collect();
+        let shalom_end = "שלום".len();
+        let abc_start = "שלום ".len();
+        let abc_end = "שלום abc".len();
+        let olam_start = "שלום abc ".len();
+
+        let first_word_xs: Vec<(usize, f32)> = glyphs.iter().filter(|g| g.index < shalom_end).map(|g| (g.index, f32::from(g.position.x))).collect();
+        let latin_xs: Vec<(usize, f32)> = glyphs.iter().filter(|g| g.index >= abc_start && g.index < abc_end).map(|g| (g.index, f32::from(g.position.x))).collect();
+        let second_word_xs: Vec<(usize, f32)> = glyphs.iter().filter(|g| g.index >= olam_start).map(|g| (g.index, f32::from(g.position.x))).collect();
+
+        assert_eq!(first_word_xs.len(), 4);
+        assert_eq!(latin_xs.len(), 3);
+        assert_eq!(second_word_xs.len(), 4);
+        // LTR paragraph base: שלום (left) < abc (middle) < עולם (right).
+        assert!(first_word_xs.last().unwrap().1 < latin_xs.first().unwrap().1, "first Hebrew word stays left of Latin");
+        assert!(latin_xs.last().unwrap().1 < second_word_xs.first().unwrap().1, "Latin stays left of second Hebrew word");
+        // Inside each Hebrew word: RTL visual order (indices strictly descend as x increases).
+        assert!(first_word_xs.windows(2).all(|w| w[0].0 > w[1].0 && w[0].1 < w[1].1), "first Hebrew word is RTL inside: {first_word_xs:?}");
+        assert!(second_word_xs.windows(2).all(|w| w[0].0 > w[1].0 && w[0].1 < w[1].1), "second Hebrew word is RTL inside: {second_word_xs:?}");
+        // Inside Latin: LTR visual order.
+        assert!(latin_xs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "Latin is LTR inside: {latin_xs:?}");
+    }
+
+    #[test]
+    fn arabic_harakat_vertical_offsets_follow_gpui_y_down_coordinates() {
+        // إِلَّا: kasra (U+0650, below base) must have positive y (down), shadda+fatha (above base) negative y (up).
+        let text = "إِلَّا";
+        let layout = shape(text);
+        let glyphs: Vec<&ShapedGlyph> = layout.runs.iter().flat_map(|r| &r.glyphs).collect();
+        let kasra_byte = text.find('\u{0650}').unwrap();
+        let shadda_byte = text.find('\u{0651}').unwrap();
+        let fatha_byte = text.find('\u{064e}').unwrap();
+        let kasra_y = glyphs.iter().find(|g| g.index == kasra_byte).map(|g| f32::from(g.position.y));
+        let above_y = glyphs
+            .iter()
+            .find(|g| g.index == shadda_byte || g.index == fatha_byte)
+            .map(|g| f32::from(g.position.y));
+        assert!(kasra_y.is_some_and(|y| y > 0.0), "kasra must sit below baseline (+y in GPUI): {kasra_y:?}");
+        assert!(above_y.is_some_and(|y| y < 0.0), "shadda/fatha must sit above baseline (-y in GPUI): {above_y:?}");
+    }
+
+    #[test]
+    fn k0129_o13_arabic_and_hebrew_single_words_and_mixed_lines_match_ltr_base() {
+        let glyph_ids = |text: &str| -> Vec<(FontId, GlyphId)> {
+            let layout = shape(text);
+            layout
+                .runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter().map(move |g| (r.font_id, g.id)))
+                .collect()
+        };
+        let alone = |seen: &str| -> Vec<(FontId, GlyphId)> {
+            seen.chars()
+                .flat_map(|c| glyph_ids(&c.to_string()))
+                .collect()
+        };
+        // O13 lines 1, 2, 4, 6, 7 from K0129-rtl-glyph-order.md
+        for (input, expected_visual) in [
+            ("\u{627}\u{62f}\u{631}\u{648}", "\u{648}\u{631}\u{62f}\u{627}"),
+            ("\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{5dd}\u{5d5}\u{5dc}\u{5e9}"),
+            ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} def", "\u{5dd}\u{5d5}\u{5dc}\u{5e9} def"),
+            ("a \u{5d0}\u{5d1} 12", "a 12 \u{5d1}\u{5d0}"),
+            ("a(\u{5d0}\u{5d1})b", "a(\u{5d1}\u{5d0})b"),
+        ] {
+            assert_eq!(
+                glyph_ids(input),
+                alone(expected_visual),
+                "{input:?} should shape visually as {expected_visual:?} left-to-right"
+            );
+        }
     }
 }
