@@ -1006,6 +1006,7 @@ impl MacTextSystemState {
             descent: max_descent.into(),
             len: text.len(),
             ligatures: Vec::new(),
+            bidi: Vec::new(),
         }
     }
 }
